@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Virtual environments (run.bat/run.sh and build.bat create these)
+.venv/
+.venv-build/
+venv/
+
+# Build output. Installers are published as GitHub Release assets,
+# never committed.
+build/
+dist/
+release/
+*.spec
+!GoProAgent.spec
+
+# IDE
+.idea/
+
+# Signing keys must never be committed (see docs/DISTRIBUTION.md).
+*.key
+*.pem
+signing/
+
+# OS junk
+Thumbs.db
+.DS_Store

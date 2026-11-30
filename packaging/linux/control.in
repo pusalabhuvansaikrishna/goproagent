@@ -1,0 +1,15 @@
+Package: goproagent
+Version: @VERSION@
+Section: video
+Priority: optional
+Architecture: amd64
+Maintainer: @MAINTAINER@
+Installed-Size: @INSTALLED_SIZE@
+Depends: libc6 (>= 2.31), libx11-6, libfontconfig1
+Homepage: @HOMEPAGE@
+Description: GoPro Agent - USB control of GoPro cameras
+ Controls GoPro cameras (HERO8 Black and newer, in "GoPro Connect" USB mode)
+ for the sign-language web app, through a local API on port 8787.
+ .
+ Open "GoPro Agent" from the Applications menu and click Start. It does not
+ start at login unless you tick "Start when I log in" in its window.

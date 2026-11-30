@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=GoPro Agent
+GenericName=GoPro Camera Control
+Comment=Controls GoPro cameras over USB for the sign-language web app
+Exec=/opt/goproagent/GoProAgent
+Icon=goproagent
+Terminal=false
+Categories=AudioVideo;Video;
+Keywords=GoPro;camera;USB;recording;
+StartupNotify=true
+StartupWMClass=Goproagent

@@ -1,0 +1,20 @@
+#!/bin/sh
+# goproagent postrm: runs as root after the files are gone.
+set -e
+
+case "$1" in
+    remove|purge)
+        # A "Start when I log in" entry would now point at a missing program.
+        getent passwd | while IFS=: read -r _name _pw uid _gid _gecos home _shell; do
+            case "$uid" in ''|*[!0-9]*) continue ;; esac
+            [ "$uid" -ge 1000 ] && [ "$uid" -lt 65534 ] || continue
+            auto="$home/.config/autostart/goproagent.desktop"
+            if [ -f "$auto" ] && grep -q '/opt/goproagent/' "$auto"; then
+                rm -f "$auto"
+            fi
+        done
+        # Recordings in ~/.signlanguage-agent are kept on purpose.
+        ;;
+esac
+
+exit 0

@@ -1,0 +1,10 @@
+{
+  "_comment": "Release settings read by tools/release_manifest.py. The version comes from version.py, the agent's identity from agent_info.py, and the notes from CHANGELOG.md.",
+  "minimum_supported_version": "2.0.0",
+  "mandatory_update": false,
+  "minimum_backend_version": null,
+  "packages": [
+    {"file": "GoProAgent-Setup-{version}.exe", "os": "windows", "arch": "x64", "format": "windows-setup"},
+    {"file": "goproagent_{version}_amd64.deb", "os": "linux", "arch": "x64", "format": "deb"}
+  ]
+}

@@ -1,0 +1,8 @@
+# Shell scripts must keep LF endings or Linux refuses to run them
+# ("/bin/bash^M: bad interpreter"); batch files need CRLF for cmd.exe.
+*.sh   text eol=lf
+*.bat  text eol=crlf
+*.py   text eol=lf
+# Linux package scripts and files have no .sh extension but go into the
+# .deb as-is, so they must keep LF endings too.
+packaging/linux/** text eol=lf

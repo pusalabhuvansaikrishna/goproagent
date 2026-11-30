@@ -1,0 +1,16 @@
+#!/bin/sh
+# goproagent prerm: runs as root before the files are removed or replaced.
+set -e
+
+case "$1" in
+    remove|upgrade|deconfigure)
+        # Close running copies, so after an update the new version can use
+        # port 8787 (an old one left running would keep it busy).
+        if pkill -TERM -f '^/opt/goproagent/GoProAgent' 2>/dev/null; then
+            sleep 2
+            pkill -KILL -f '^/opt/goproagent/GoProAgent' 2>/dev/null || true
+        fi
+        ;;
+esac
+
+exit 0

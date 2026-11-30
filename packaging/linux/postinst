@@ -1,0 +1,67 @@
+#!/bin/sh
+# goproagent postinst: runs as root after the files are unpacked.
+set -e
+
+# Copies installed per-user by the old Setup program (<= 2.1.0) live in
+# ~/.local/share/goproagent. Their menu entry has the SAME id as this
+# package's (goproagent.desktop), and a per-user entry overrides the system
+# one, so the menu would keep launching the old copy. Remove those copies and
+# their launchers, login entries and background service. Recordings in
+# ~/.signlanguage-agent are never touched.
+remove_if_old() {  # $1 = file; removed only if it points at an old per-user copy
+    if [ -f "$1" ] && grep -q '\.local/share/goproagent' "$1" 2>/dev/null; then
+        rm -f "$1"
+    fi
+}
+
+legacy_cleanup() {
+    pkill -TERM -f '/\.local/share/goproagent/GoProAgent' 2>/dev/null || true
+    getent passwd | while IFS=: read -r _name _pw uid _gid _gecos home _shell; do
+        case "$uid" in ''|*[!0-9]*) continue ;; esac
+        [ "$uid" -ge 1000 ] && [ "$uid" -lt 65534 ] && [ -d "$home" ] || continue
+
+        desk=$(sed -n 's/^XDG_DESKTOP_DIR="\(.*\)"$/\1/p' "$home/.config/user-dirs.dirs" 2>/dev/null \
+               | sed "s|^\$HOME|$home|")
+        [ -n "$desk" ] || desk="$home/Desktop"
+
+        remove_if_old "$home/.local/share/applications/goproagent.desktop"
+        remove_if_old "$desk/goproagent.desktop"
+
+        # Login entry: an old always-on one is removed; one the user turned on
+        # ("Start when I log in") is pointed at the new location instead.
+        auto="$home/.config/autostart/goproagent.desktop"
+        if [ -f "$auto" ] && grep -q '\.local/share/goproagent' "$auto"; then
+            if grep -q -- '--autostart' "$auto"; then
+                sed -i 's|^Exec=.*|Exec=/opt/goproagent/GoProAgent --autostart --minimized|' "$auto"
+            else
+                rm -f "$auto"
+            fi
+        fi
+
+        bin="$home/.local/bin/goproagent"  # would shadow /usr/bin/goproagent
+        if [ -L "$bin" ] && readlink "$bin" | grep -q '\.local/share/goproagent'; then
+            rm -f "$bin"
+        fi
+
+        rm -f "$home/.config/systemd/user/default.target.wants/goproagent.service"
+        remove_if_old "$home/.config/systemd/user/goproagent.service"
+
+        rm -rf "$home/.local/share/goproagent" "$home/.local/share/goproagent.new" \
+               "$home/.local/share/goproagent.old"
+    done
+}
+
+case "$1" in
+    configure)
+        legacy_cleanup || true
+        # dpkg triggers normally do these; harmless to repeat.
+        if command -v update-desktop-database >/dev/null 2>&1; then
+            update-desktop-database -q /usr/share/applications || true
+        fi
+        if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+            gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+        fi
+        ;;
+esac
+
+exit 0
