@@ -6,6 +6,7 @@ DEB=${1:-$(ls -t /dist/goproagent_*_amd64.deb | head -1)}  # newest unless given
 # Versions come from the package under test, so this script works for every
 # release. NEXT sorts after VER in Debian ordering ("2.2.1+test" > "2.2.1").
 VER=$(dpkg-deb -f "$DEB" Version)
+APPVER=${VER/\~/-}   # Debian "2.3.0~beta.1" is the app's "2.3.0-beta.1"
 NEXT="${VER}+test"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq >/dev/null
@@ -39,7 +40,7 @@ check "[ ! -e $H/.config/autostart/goproagent.desktop ]" "old always-on login en
 check "[ ! -L $H/.local/bin/goproagent ]" "old ~/.local/bin link removed"
 check "[ ! -e $H/.config/systemd/user/goproagent.service ] && [ ! -L $H/.config/systemd/user/default.target.wants/goproagent.service ]" "old systemd service removed"
 check "[ -f $H/.signlanguage-agent/recordings/take1.mp4 ]" "recordings kept"
-check "/opt/goproagent/GoProAgent --version | grep -qF '$VER'" "version $VER"
+check "/opt/goproagent/GoProAgent --version | grep -qF '$APPVER'" "version $APPVER"
 
 echo "=== open from the menu entry (as user u, virtual display)"
 EXEC=$(sed -n 's/^Exec=//p' /usr/share/applications/goproagent.desktop)

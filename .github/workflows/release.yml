@@ -1,0 +1,230 @@
+# Builds, tests, signs and publishes a GoPro Agent release on GitHub Releases.
+#
+# Start it by EITHER:
+#   - pushing a tag  gopro-agent-v<version>  (publish.bat does this for you), or
+#   - Actions > "Release agent" > Run workflow (uses version.py of the chosen
+#     branch; untick "publish" for a test build that only uploads artifacts).
+#
+# Flow: check -> tests (Windows + Linux) -> build Windows Setup + Linux .deb
+#       (each test-installed on a clean machine) -> manifest + SHA-256 +
+#       Ed25519 signature, verified against the key built into the agent ->
+#       draft release -> upload -> publish.
+# The release stays a draft until EVERY step has passed, and a failed run
+# deletes its draft, so a broken build can never replace the current release.
+# Docs: docs/RELEASING.md
+
+name: Release agent
+
+on:
+  push:
+    tags: ["gopro-agent-v*"]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish the GitHub Release (untick to only build and test)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-agent
+  cancel-in-progress: false
+
+env:
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  check:
+    name: Check version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.info.outputs.version }}
+      tag: ${{ steps.info.outputs.tag }}
+      prerelease: ${{ steps.info.outputs.prerelease }}
+      make_latest: ${{ steps.info.outputs.make_latest }}
+      publish: ${{ steps.mode.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: List existing releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release list --repo "$GITHUB_REPOSITORY" --limit 500 --json tagName --jq '.[].tagName' > existing-tags.txt
+      - name: Check the version may be released
+        id: info
+        run: python tools/ci_release.py info --event "$GITHUB_EVENT_NAME" --ref-name "$GITHUB_REF_NAME" --existing-tags existing-tags.txt | tee -a "$GITHUB_OUTPUT"
+      - name: Publish or test build?
+        id: mode
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "push" ] || [ "${{ inputs.publish }}" = "true" ]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  test:
+    name: Tests (${{ matrix.os }})
+    needs: check
+    strategy:
+      fail-fast: true
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: python -m pip install --disable-pip-version-check -r requirements.txt
+      - run: python -m unittest discover -s tests -v
+
+  build-windows:
+    name: Build Windows Setup
+    needs: [check, test]
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install build tools
+        run: python -m pip install --disable-pip-version-check pyinstaller -r requirements.txt "pillow>=10"
+      - name: Build (bundles ffmpeg, verified by checksum)
+        run: python build_dist.py
+      - name: Test-install on a clean Windows and check the running version
+        shell: pwsh
+        run: |
+          $setup = "dist\GoProAgent-Setup-$env:VERSION.exe"
+          if (-not (Test-Path $setup)) { throw "$setup was not built" }
+          # Wait for Setup itself only: -Wait would also wait for the agent it starts.
+          function Invoke-Setup([string[]]$SetupArgs) {
+            $p = Start-Process $setup -ArgumentList $SetupArgs -PassThru
+            $null = $p.Handle  # keeps ExitCode readable after exit
+            if (-not $p.WaitForExit(300000)) { $p.Kill(); throw "Setup $SetupArgs did not finish in 5 minutes" }
+            return $p.ExitCode
+          }
+          $rc = Invoke-Setup @('--install','--quiet','--headless')
+          if ($rc -ne 0) { Get-Content "$HOME\.signlanguage-agent\setup.log" -ErrorAction SilentlyContinue; throw "Setup exited with $rc" }
+          $installed = (Get-Content "$env:LOCALAPPDATA\Programs\GoProAgent\version.txt").Trim()
+          if ($installed -ne $env:VERSION) { throw "version.txt says $installed, expected $env:VERSION" }
+          $health = $null
+          foreach ($i in 1..30) {
+            try { $health = Invoke-RestMethod http://127.0.0.1:8787/health -TimeoutSec 2; break } catch { Start-Sleep 2 }
+          }
+          if ($null -eq $health) { Get-Content "$HOME\.signlanguage-agent\agent.log" -Tail 50 -ErrorAction SilentlyContinue; throw "installed agent did not answer on :8787" }
+          if ($health.version -ne $env:VERSION) { throw "running agent reports $($health.version), expected $env:VERSION" }
+          Write-Host "Installed agent is running and reports version $($health.version)"
+          $rc = Invoke-Setup @('--uninstall','--quiet')
+          if ($rc -ne 0) { throw "uninstall exited with $rc" }
+          if (Test-Path "$env:LOCALAPPDATA\Programs\GoProAgent\GoProAgent.exe") { throw "uninstall left the app behind" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-setup
+          path: dist/GoProAgent-Setup-${{ env.VERSION }}.exe
+          if-no-files-found: error
+          retention-days: 14
+
+  build-linux:
+    name: Build Linux .deb
+    needs: [check, test]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build in Debian 11 (glibc 2.31) with Docker
+        env:
+          DEB_MAINTAINER: "${{ github.repository_owner }} <${{ github.repository_owner }}@users.noreply.github.com>"
+          DEB_HOMEPAGE: "https://github.com/${{ github.repository }}"
+        run: ./build-deb.sh
+      - name: Test-install on a clean Ubuntu 22.04 (install, open, upgrade, uninstall)
+        run: |
+          deb="goproagent_${VERSION}_amd64.deb"
+          test -f "dist/$deb"
+          docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/packaging/linux:/t:ro" ubuntu:22.04 \
+            bash /t/test-deb.sh "/dist/$deb" | tee deb-test.log
+          grep -q '^PASS' deb-test.log
+          if grep -q '^FAIL' deb-test.log; then echo "::error::Ubuntu install test failed"; exit 1; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-deb
+          path: dist/goproagent_${{ env.VERSION }}_amd64.deb
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Sign and publish
+    needs: [check, build-windows, build-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # only this job may create releases
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      TAG: ${{ needs.check.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Build and sign the manifest
+        env:
+          AGENT_SIGNING_KEY: ${{ secrets.AGENT_SIGNING_KEY }}
+        run: |
+          if [ -z "$AGENT_SIGNING_KEY" ]; then
+            echo "::error::The AGENT_SIGNING_KEY secret is not set (Settings > Secrets and variables > Actions). See docs/RELEASING.md."
+            exit 1
+          fi
+          python tools/release_manifest.py build --dist dist --tag "$TAG" --repository "$GITHUB_REPOSITORY" --require-signature
+      - name: Verify signature and checksums with the key built into the agent
+        run: python tools/release_manifest.py verify --dist dist
+      - name: Release notes
+        run: python tools/ci_release.py notes --manifest dist/manifest.json --out notes.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: |
+            dist/*
+            notes.md
+          retention-days: 14
+      - name: Create draft release and upload assets
+        if: needs.check.outputs.publish == 'true'
+        run: |
+          flags=()
+          [ "${{ needs.check.outputs.prerelease }}" = "true" ] && flags+=(--prerelease)
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" \
+            --title "GoPro Agent $VERSION" --notes-file notes.md "${flags[@]}"
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" \
+            "dist/GoProAgent-Setup-$VERSION.exe" "dist/goproagent_${VERSION}_amd64.deb" \
+            dist/manifest.json dist/manifest.json.sig dist/SHA256SUMS.txt
+      - name: Check the uploaded assets
+        if: needs.check.outputs.publish == 'true'
+        run: |
+          mkdir -p check
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir check
+          cd check && sha256sum -c SHA256SUMS.txt
+          cmp manifest.json ../dist/manifest.json && cmp manifest.json.sig ../dist/manifest.json.sig
+      - name: Publish
+        if: needs.check.outputs.publish == 'true'
+        run: |
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false \
+            --latest=${{ needs.check.outputs.make_latest }}
+          echo "### Published GoPro Agent $VERSION" >> "$GITHUB_STEP_SUMMARY"
+          echo "https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"
+      - name: Remove the draft if anything failed
+        if: failure() && needs.check.outputs.publish == 'true'
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft | grep -qx true; then
+            gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes
+            echo "Deleted the draft release $TAG; the previous release is unchanged."
+          fi

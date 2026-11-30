@@ -54,8 +54,9 @@ The full guide, including updating, uninstalling and start at login, is in [docs
 
 ## Releases and updates
 
-Releases are published on **GitHub Releases** with tags like
-`gopro-agent-v2.3.0`. Betas (`gopro-agent-v2.4.0-beta.1`) are marked as
+Releases are built, tested, signed and published automatically by
+[GitHub Actions](.github/workflows/release.yml) on **GitHub Releases**, with
+tags like `gopro-agent-v2.3.0`. Betas (`gopro-agent-v2.4.0-beta.1`) are marked as
 pre-releases. Each release contains:
 
 | Asset | Purpose |
@@ -94,11 +95,15 @@ python -m unittest discover -s tests
 # Build installers
 build.bat                   # Windows Setup  -> dist\GoProAgent-Setup-<version>.exe
 ./build-deb.sh              # Ubuntu package -> dist/goproagent_<version>_amd64.deb (needs Docker)
-release.bat                 # everything: bump version, test, build both, test-install the .deb
+release.bat                 # local build of both into release\<version>\ (nothing published)
+
+# Publish a release on GitHub (CI builds, tests, signs and publishes it)
+publish.bat [2.4.0 | 2.4.0-beta.1]
 ```
 
 The version is set in one place, [`version.py`](version.py). Building,
-packaging and releasing are covered in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+packaging are covered in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md), publishing
+releases in [docs/RELEASING.md](docs/RELEASING.md).
 
 ### Project layout
 
@@ -114,6 +119,7 @@ packaging and releasing are covered in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md
 | `installer.py`, `setup_main.py`, `autostart.py` | Per-user installer, uninstaller, start at login |
 | `updater/` | Release manifest, Ed25519 verification, version comparison |
 | `tools/release_manifest.py` | Builds, signs and verifies the release manifest |
+| `.github/workflows/release.yml`, `publish.bat`, `tools/ci_release.py`, `tools/tag_release.py` | Release pipeline: tag, build, test, sign, publish |
 | `build_dist.py`, `build*.sh`, `build.bat`, `release.py`, `packaging/` | Builds, the `.deb` package, icons |
 | `agent_info.py`, `release.json`, `CHANGELOG.md` | Agent identity, release settings, release notes |
 | `tests/` | Unit and integration tests |
@@ -122,7 +128,8 @@ packaging and releasing are covered in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md
 
 - [Installing, updating and uninstalling](docs/INSTALL.md)
 - [Agent API (HTTP and WebSocket)](docs/API.md)
-- [Development, building and releasing](docs/DEVELOPMENT.md)
+- [Development and building](docs/DEVELOPMENT.md)
+- [Publishing releases (CI pipeline, signing keys)](docs/RELEASING.md)
 - [Troubleshooting](docs/TROUBLESHOOTING.md)
 - [Changelog](CHANGELOG.md)
 

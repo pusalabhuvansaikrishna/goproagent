@@ -1,6 +1,6 @@
 # Development, building and releasing
 
-Running from source, building the Windows Setup and the Linux `.deb`, and making a release. Back to the [README](../README.md).
+Running from source, and building the Windows Setup and the Linux `.deb`. Publishing releases is in [RELEASING.md](RELEASING.md). Back to the [README](../README.md).
 
 ## Running from source (developers)
 
@@ -96,7 +96,11 @@ the package details. The packaging files are in `packaging/linux/`.
   `goproagent --headless` (Ctrl+C stops it), or open the app on the machine
   itself.
 
-## Making a release (after you change something)
+## Local release build (release.bat)
+
+> To **publish** a release on GitHub (what users and the website download),
+> use `publish.bat` and the CI pipeline instead: see [RELEASING.md](RELEASING.md).
+> `release.bat` builds the same files on this PC without publishing them.
 
 Double-click **`release.bat`**. It does everything and opens the folder with
 the files to share:

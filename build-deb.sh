@@ -40,6 +40,10 @@ docker run --rm --platform linux/amd64 \
     sed "s/\r\$//" build.sh | bash -s -- --app-only
 
     VERSION=$(python3 -c "import version; print(version.__version__)")
+    # Debian version: "2.3.0-beta.1" -> "2.3.0~beta.1" so a beta sorts BEFORE
+    # its final release (with "-", dpkg would read "beta.1" as a revision
+    # and treat the beta as newer than 2.3.0). The file name keeps "-".
+    DEB_VERSION=${VERSION/-/\~}
     PKG=goproagent_${VERSION}_amd64
     STAGE=/tmp/deb/$PKG
     rm -rf "$STAGE"
@@ -62,7 +66,7 @@ docker run --rm --platform linux/amd64 \
 
     # 3. Control file + maintainer scripts.
     SIZE=$(du -sk --exclude=DEBIAN "$STAGE" | cut -f1)
-    sed -e "s/\r\$//" -e "s/@VERSION@/$VERSION/" -e "s/@INSTALLED_SIZE@/$SIZE/" \
+    sed -e "s/\r\$//" -e "s/@VERSION@/$DEB_VERSION/" -e "s/@INSTALLED_SIZE@/$SIZE/" \
         -e "s|@MAINTAINER@|$MAINTAINER|" -e "s|@HOMEPAGE@|$HOMEPAGE|" \
         $P/control.in > "$STAGE/DEBIAN/control"
     for s in postinst prerm postrm; do
