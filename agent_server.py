@@ -1,7 +1,7 @@
 """Entry point. Run with:  python agent_server.py
 
 Exposes, on ws://localhost:8787 / http://localhost:8787 :
-  GET  /health                          -> {"status": "ok", "agentId", "version", ..., "diskFreeGB", "diskLevel"}
+  GET  /health                          -> {"status": "ok", "agentId", "version", "update", ..., "diskFreeGB", "diskLevel"}
   GET  /storage                         -> recordings folder size, free disk space
                                             (level "ok" | "warning" | "critical") and the
                                             retention settings (see agent_settings.py)
@@ -101,6 +101,7 @@ import aiohttp
 from aiohttp import WSMsgType, web
 
 import agent_info
+from updater import status as update_status
 from camera_manager import MJPEG_BOUNDARY, PHOTOS_STAGING_DIR, RECORDINGS_DIR, CameraManager
 from cors import apply_cors_headers, cors_middleware
 
@@ -244,6 +245,9 @@ async def health_handler(_request: web.Request) -> web.Response:
     disk = manager.last_disk_status or {}
     return web.json_response({
         "status": "ok", "agentId": agent_info.AGENT_ID, "version": agent_info.VERSION,
+        # Latest update check (None until the first check): lets the web app
+        # show "please update the agent" / "update required".
+        "update": update_status.snapshot(),
         "cameras": len(manager.cameras), "state": manager.state,
         "diskFreeGB": disk.get("freeGB"), "diskLevel": disk.get("level"),
     })

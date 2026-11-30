@@ -17,4 +17,10 @@ AGENT_DESCRIPTION = ("Controls GoPro cameras (HERO8 Black or newer) over USB for
 # Change it here if the repository is renamed or moved.
 GITHUB_REPOSITORY = "pusalabhuvansaikrishna/goproagent"
 
+# The website's backend API (agent catalogue + update checks). Installed
+# agents ask it whether an update exists; if it's unreachable they read
+# GitHub Releases directly. Either way they install only releases whose
+# signed manifest verifies (updater/trusted_keys.py).
+UPDATE_API_URL = "https://drishti.iiit.ac.in/api"
+
 VERSION = __version__

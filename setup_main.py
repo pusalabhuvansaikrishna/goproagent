@@ -72,6 +72,9 @@ def main() -> int:
         # Don't hand our bundled-library path to systemctl, xdg-open, the agent...
         installer.sanitize_process_env()
 
+    if "--update" in args:
+        return run_update(args)
+
     action = installer.decide(args)
     logger.info("%s Setup %s: %s (installed: %s)", APP_NAME, __version__, action, installer.installed_version())
     try:
@@ -106,6 +109,35 @@ def main() -> int:
         logger.exception("Setup failed")
         notify(f"{APP_NAME} could not be installed:\n{exc}\n\nDetails: {DATA_DIR / 'setup.log'}", error=True)
         return 1
+
+
+def run_update(args: list[str]) -> int:
+    """Started by the running app's "Update Now" (updater/apply.py), with
+    --update --install --quiet [--resume-agent]. Installs, then starts the
+    new version with --after-update <version>, which checks it really is that
+    version. On failure the previous version (still installed, because the
+    swap is atomic) is started with --update-failed <reason>."""
+    previous = installer.installed_version()
+    logger.info("%s Setup %s: update from %s", APP_NAME, __version__, previous)
+    if previous and installer._version_tuple(previous) >= installer._version_tuple(__version__):
+        logger.warning("Installed version %s is not older than %s; nothing to do", previous, __version__)
+        installer.start_installed(["--update-failed", f"version {previous} is already installed."])
+        return 0
+    payload = payload_path()
+    try:
+        if payload is None:
+            raise RuntimeError("this Setup file is incomplete (no app inside)")
+        logger.info("%s", installer.install(payload))
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Update failed")
+        if installer.installed_exe().exists():
+            installer.start_installed(["--update-failed", str(exc)[:300]])
+        return 1
+    relaunch = ["--after-update", __version__]
+    if "--resume-agent" in args:
+        relaunch.append("--autostart")
+    installer.start_installed(relaunch)
+    return 0
 
 
 if __name__ == "__main__":

@@ -259,9 +259,30 @@ def _safe_members(tar: tarfile.TarFile, dest: Path):
         yield m
 
 
-def _extract_payload(payload: Path) -> None:
+def self_test(app_dir: Path) -> None:
+    """Runs `<new app> --self-test` (imports every module, no window, no
+    server) BEFORE the new version replaces the installed one, so a broken
+    build can't take the place of a working one."""
+    exe = app_dir / EXE_NAME
+    kwargs: dict = {"env": child_env(), "stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE,
+                    "stderr": subprocess.STDOUT, "timeout": 120}
+    if IS_WINDOWS:
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    try:
+        r = subprocess.run([str(exe), "--self-test"], **kwargs)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f"the new version could not run its self-test ({exc}); the installed version was kept") from None
+    if r.returncode != 0:
+        out = (r.stdout or b"").decode("utf-8", "replace").strip()[-500:]
+        raise RuntimeError(f"the new version failed its self-test (exit {r.returncode}); the installed version "
+                           f"was kept. {out}")
+
+
+def _extract_payload(payload: Path, verify=None) -> None:
     """Unpacks the app into install_dir(): into a staging folder first, then
-    swapped in, so a failed or interrupted update never leaves half an app."""
+    swapped in, so a failed or interrupted update never leaves half an app.
+    `verify(staging_dir)` (e.g. self_test) runs before the swap; if it raises,
+    the installed version is left untouched."""
     target = install_dir()
     staging = target.with_name(target.name + ".new")
     old = target.with_name(target.name + ".old")
@@ -274,10 +295,22 @@ def _extract_payload(payload: Path) -> None:
             p = staging / name
             if p.exists():
                 p.chmod(0o755)
+    if verify is not None:
+        try:
+            verify(staging)
+        except Exception:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
     shutil.rmtree(old, ignore_errors=True)
     if target.exists():
         _rename_with_retry(target, old)
-    _rename_with_retry(staging, target)
+    try:
+        _rename_with_retry(staging, target)
+    except Exception:
+        # Put the previous version back rather than leave no app at all.
+        if old.exists() and not target.exists():
+            _rename_with_retry(old, target)
+        raise
     shutil.rmtree(old, ignore_errors=True)
 
 
@@ -447,7 +480,7 @@ def install(payload: Path, service: bool = False) -> str:
     previous = installed_version()
     if exe.exists():
         stop_installed()
-    _extract_payload(payload)
+    _extract_payload(payload, verify=self_test)
     (install_dir() / "version.txt").write_text(__version__, encoding="utf-8")
     if IS_WINDOWS:
         _register_windows(exe)

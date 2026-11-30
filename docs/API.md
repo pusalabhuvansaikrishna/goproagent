@@ -12,7 +12,7 @@ Anything that has to be stored permanently (sessions, uploads, users) is the web
 
 | Method | Path | What it does |
 |---|---|---|
-| GET | `/health` | `{"status": "ok", "agentId", "version", "cameras", "state", "diskFreeGB", "diskLevel"}` |
+| GET | `/health` | `{"status": "ok", "agentId", "version", "update", "cameras", "state", "diskFreeGB", "diskLevel"}`. `update` is `null` until the first update check, then `{"latestVersion", "updateAvailable", "updateRequired", "canSelfUpdate", "checkedAt"}` |
 | GET | `/storage` | Recordings folder size, free disk space (`ok` / `warning` / `critical`) and retention settings |
 | POST | `/takes/{takeId}/uploaded` | The web app **must** call this after the backend accepted an upload: `{"clips": [{"cameraId", "filename"}]}`. Only confirmed clips are ever deleted. |
 | GET | `/cameras` | Connected cameras |

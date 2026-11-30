@@ -88,7 +88,7 @@ release:
   The login page's Windows/Linux buttons and `GET /api/agents/gopro-agent`
   then offer the new version. See `docs/AGENT_DISTRIBUTION.md` in the
   backend repository.
-- **Installed agents:** they ask the backend's
+- **Installed agents** (details in [UPDATES.md](UPDATES.md)): they ask the backend's
   `POST /api/agents/gopro-agent/update-check`, then download the signed
   manifest and verify it themselves before installing anything.
 

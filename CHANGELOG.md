@@ -10,10 +10,16 @@ pipeline refuses stable releases without one. Beta releases
 
 ## 2.3.0
 
-- `/health` now reports the agent ID and version, so the website can tell
-  when an agent is out of date.
+- **Automatic updates.** The new Updates section shows the installed and
+  latest version, what's new and when it last checked; **Update Now**
+  downloads, verifies (signature and SHA-256) and installs the update, then
+  reopens GoPro Agent. It checks at startup and every 6 hours, never updates
+  during a recording, and warns when an update is required. Beta versions
+  are opt-in.
+- Updates are safe: a new version must pass a self-test before it replaces
+  the installed one, and a failed or cancelled update keeps the old version.
+- `/health` now reports the agent ID, version and update status, so the
+  website can tell when an agent is out of date.
 - Releases are built, tested on clean Windows and Ubuntu machines, signed and
   published automatically by GitHub Actions (`publish.bat`).
 - Ubuntu packages of beta versions now sort before the final release.
-- Groundwork for automatic updates: signed release manifests and beta
-  version ordering (`2.3.0-beta.1` installs before `2.3.0`).

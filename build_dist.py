@@ -54,6 +54,9 @@ FFMPEG_DOWNLOADS = {
 APP_HIDDEN_IMPORTS = [
     "agent_server", "camera_manager", "gopro_drivers", "cors", "agent_settings",
     "media_validation", "retention", "installer", "version", "camera_test_window", "autostart",
+    "agent_info", "updater.controller", "updater.checker", "updater.apply", "updater.net", "updater.store",
+    "updater.status", "updater.manifest", "updater.ed25519", "updater.trusted_keys", "updater.versioning",
+    "updater.platform_info",
     "PIL._tkinter_finder",
 ]
 
@@ -178,6 +181,7 @@ def build_setup(payload: Path, debug: bool) -> Path:
     name = f"GoProAgent-Setup-{__version__}" + ("" if IS_WINDOWS else f"-{platform_tag()}")
     args = ["--name", name, "--onefile", "--paths", str(ROOT),
             "--hidden-import", "installer", "--hidden-import", "version", "--hidden-import", "autostart",
+            "--hidden-import", "updater.versioning",
             "--add-data", f"{payload}{os.pathsep}."]
     if IS_WINDOWS:
         args.append("--console" if debug else "--windowed")

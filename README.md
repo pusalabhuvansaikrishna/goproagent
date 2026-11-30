@@ -23,6 +23,7 @@ installs with one file, and needs no Python, drivers or other software.
 - **Finds cameras by itself** over mDNS and a scan of the GoPro USB network. It picks the right protocol per camera (Open GoPro API or the older gpControl API).
 - **Protects the disk:** warns when space runs low, refuses to start a recording that wouldn't fit, and deletes local copies only after the website confirms they were uploaded.
 - **Desktop window:** Start and Stop buttons, a live log, a "Test camera" preview, and an optional "Start when I log in" setting. On servers it can run headless (`--headless`).
+- **Updates itself:** checks for new versions, shows what's new, and installs signed, verified updates with one click (**Update Now**). It never interrupts a recording.
 - **Safe by default:** it listens only on `localhost` and answers only the web app's own address. Every other website gets `403` (see [CORS](docs/API.md#which-websites-can-use-the-agent-cors)).
 
 ## Supported cameras
@@ -68,9 +69,9 @@ pre-releases. Each release contains:
 | `SHA256SUMS.txt` | Checksums, for checking a download by hand |
 
 The website reads these releases through its backend to show the agent
-catalogue and to answer update checks. The agent's built-in updater
-("Update Now" in its window, still being built, see [CHANGELOG.md](CHANGELOG.md))
-checks the manifest's signature against the public key built into it
+catalogue and to answer update checks. Installed agents check for updates by
+themselves, and **Update Now** in the window installs them
+([how updates work](docs/UPDATES.md)). Before installing, the agent checks the manifest's signature against the public key built into it
 ([`updater/trusted_keys.py`](updater/trusted_keys.py)), then the
 installer's SHA-256, so a modified or corrupted download is never run. The
 release notes come from [CHANGELOG.md](CHANGELOG.md).
@@ -117,7 +118,7 @@ releases in [docs/RELEASING.md](docs/RELEASING.md).
 | `media_validation.py` | Checks for empty or cut-off clips |
 | `launcher.py`, `camera_test_window.py` | Desktop window (Tk) and the "Test camera" preview |
 | `installer.py`, `setup_main.py`, `autostart.py` | Per-user installer, uninstaller, start at login |
-| `updater/` | Release manifest, Ed25519 verification, version comparison |
+| `updater/` | Self-update: checks, signed-manifest verification, resumable verified downloads, install hand-over |
 | `tools/release_manifest.py` | Builds, signs and verifies the release manifest |
 | `.github/workflows/release.yml`, `publish.bat`, `tools/ci_release.py`, `tools/tag_release.py` | Release pipeline: tag, build, test, sign, publish |
 | `build_dist.py`, `build*.sh`, `build.bat`, `release.py`, `packaging/` | Builds, the `.deb` package, icons |
@@ -127,6 +128,7 @@ releases in [docs/RELEASING.md](docs/RELEASING.md).
 ## Documentation
 
 - [Installing, updating and uninstalling](docs/INSTALL.md)
+- [Updates (Update Now, how updates are verified)](docs/UPDATES.md)
 - [Agent API (HTTP and WebSocket)](docs/API.md)
 - [Development and building](docs/DEVELOPMENT.md)
 - [Publishing releases (CI pipeline, signing keys)](docs/RELEASING.md)

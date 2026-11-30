@@ -1057,6 +1057,17 @@ class CameraManager:
                 continue
         return best
 
+    def update_blocker(self) -> str | None:
+        """Why the agent must not be closed for an update right now, or None."""
+        if self.state == "recording":
+            return "A recording is in progress. Stop it first."
+        if self.state == "finalizing":
+            return "The last recording is still being saved. Wait until it finishes."
+        if self._pending_proxy:
+            return (f"{len(self._pending_proxy)} clip(s) are still being copied from the cameras. "
+                    "Wait until they finish.")
+        return None
+
     def proxy_pending(self, camera_id: str, camera_path: str) -> bool:
         """True while this clip is still being downloaded or converted."""
         return (camera_id, Path(camera_path).name) in self._pending_proxy

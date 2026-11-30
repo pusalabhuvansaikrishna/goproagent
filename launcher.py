@@ -12,6 +12,12 @@ preview plus battery / charging / free space (needs Pillow).
 
 The window opens with the agent STOPPED: click Start (or pass --autostart).
 
+Updates: the "Updates" section checks for new versions (at startup and every
+few hours), shows what's new and installs them with "Update Now" (see
+updater/ and docs/UPDATES.md). Internal flags: --self-test (Setup runs it on
+a new version before it replaces the installed one), --after-update <version>
+and --update-failed <reason> (passed by the installer when it reopens the app).
+
 Run from source:   python launcher.py            (window)
                    python launcher.py --headless (console only; used
                    automatically when there is no display or no tkinter)
@@ -36,12 +42,12 @@ from pathlib import Path
 # console mode instead of failing to start. See main().
 try:
     import tkinter as tk
-    from tkinter import ttk
+    from tkinter import messagebox, ttk
     from tkinter.scrolledtext import ScrolledText
 
     TK_IMPORT_ERROR: Exception | None = None
 except ImportError as _exc:  # e.g. Linux without the python3-tk package
-    tk = ttk = ScrolledText = None  # type: ignore[assignment]
+    tk = ttk = ScrolledText = messagebox = None  # type: ignore[assignment]
     TK_IMPORT_ERROR = _exc
 
 APP_NAME = "GoPro Agent"
@@ -53,6 +59,15 @@ logger = logging.getLogger("gopro-agent.launcher")
 
 
 # ---------------------------------------------------------------- setup
+
+
+def _arg_value(args: list[str], name: str) -> str | None:
+    """Value after `name` in args (e.g. --after-update 2.3.0), or None."""
+    if name in args:
+        i = args.index(name)
+        if i + 1 < len(args):
+            return args[i + 1]
+    return None
 
 
 def _app_dir() -> Path:
@@ -280,6 +295,11 @@ class App(tk.Tk if tk is not None else object):  # type: ignore[misc]
         hide_child_console_windows()
 
         self.runner = AgentRunner(self.q)
+        from updater.controller import UpdateController
+
+        self.updater = UpdateController(notify=lambda event, payload: self.q.put(("update", event, payload)))
+        self._install_after_stop: bool | None = None  # set while stopping the agent for an update
+        self._mandatory_warned = False
         self.agent_state = "stopped"
         self.agent_url = ""  # e.g. http://127.0.0.1:8787, set once the agent is running
         self._test_window = None  # the "Test camera" window, if open
@@ -288,6 +308,8 @@ class App(tk.Tk if tk is not None else object):  # type: ignore[misc]
 
         self._build_ui()
         self._set_state("stopped")
+        self._show_previous_update(sys.argv[1:])
+        self.updater.start_periodic()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(100, self._pump)
         self.after(1000, self._refresh_info)
@@ -347,6 +369,8 @@ class App(tk.Tk if tk is not None else object):  # type: ignore[misc]
             ttk.Checkbutton(bar, text="Start when I log in", variable=self.login_var,
                             command=self._on_toggle_login).pack(side="right", padx=(0, 12))
 
+        self._build_updates_panel()
+
         self.log = ScrolledText(
             self, wrap="word", state="disabled", font=("Consolas", 9),
             bg="#1e1e1e", fg="#d4d4d4", insertbackground="#d4d4d4", borderwidth=0,
@@ -375,11 +399,26 @@ class App(tk.Tk if tk is not None else object):  # type: ignore[misc]
             # 127.0.0.1 rather than "localhost": skips a possible IPv6 lookup detour.
             self.agent_url = detail.replace("localhost", "127.0.0.1")
         self._set_state(state, detail)
+        if state == "stopped" and self._install_after_stop is not None:
+            resume, self._install_after_stop = self._install_after_stop, None
+            self._install_update(resume)
+            return
         if state == "stopped" and self._closing:
             self._destroy()
 
     # ---- buttons
     def _on_start(self) -> None:
+        r = self.updater.result
+        if r is not None and r.update_available and r.mandatory:
+            answer = messagebox.askyesno(
+                APP_NAME,
+                f"This version ({self.updater.installed}) is no longer supported; version {r.latest} is "
+                "required.\n\nUpdate now? (Choose No to start this version anyway.)",
+                icon="warning", parent=self)
+            if answer:
+                self._on_update_now()
+                return
+            logger.warning("Starting unsupported version %s (update to %s required)", self.updater.installed, r.latest)
         self._set_state("starting")
         self.runner.start()
 
@@ -434,6 +473,7 @@ class App(tk.Tk if tk is not None else object):  # type: ignore[misc]
     def _destroy(self) -> None:
         if not self._dead:
             self._dead = True
+            self.updater.stop()
             self.destroy()
 
     def _open_recordings(self) -> None:
@@ -474,10 +514,203 @@ class App(tk.Tk if tk is not None else object):  # type: ignore[misc]
                     self._append_log(item[1], item[2])
                 elif item[0] == "state":
                     self._on_state_msg(item[1], item[2])
+                elif item[0] == "update":
+                    self._on_update_event(item[1], item[2])
         except queue.Empty:
             pass
         if not self._dead:
             self.after(100, self._pump)
+
+    # ---- updates
+    def _build_updates_panel(self) -> None:
+        box = ttk.LabelFrame(self, text="Updates", padding=(10, 4, 10, 6))
+        box.pack(fill="x", padx=12, pady=(0, 8))
+        row = ttk.Frame(box)
+        row.pack(fill="x")
+        ttk.Label(row, text=f"Installed version: {self.updater.installed}").pack(side="left")
+        self.upd_status_var = tk.StringVar(value="Not checked yet")
+        self.upd_status = ttk.Label(row, textvariable=self.upd_status_var)
+        self.upd_status.pack(side="left", padx=(16, 0))
+        self.upd_checked_var = tk.StringVar(value=self._checked_text())
+        ttk.Label(row, textvariable=self.upd_checked_var, foreground="#8a8a8a").pack(side="right")
+
+        row2 = ttk.Frame(box)
+        row2.pack(fill="x", pady=(6, 0))
+        self.check_btn = ttk.Button(row2, text="Check now", command=self._on_check_updates)
+        self.check_btn.pack(side="left")
+        self.update_btn = ttk.Button(row2, text="Update Now", command=self._on_update_now)
+        self.update_btn.pack(side="left", padx=(8, 0))
+        self.notes_btn = ttk.Button(row2, text="What's new", command=self._show_release_notes)
+        self.notes_btn.pack(side="left", padx=(8, 0))
+        self.beta_var = tk.BooleanVar(value=self.updater.settings.channel == "beta")
+        ttk.Checkbutton(row2, text="Include beta versions", variable=self.beta_var,
+                        command=lambda: self.updater.set_channel("beta" if self.beta_var.get() else "stable")
+                        ).pack(side="right")
+        self.upd_progress = ttk.Progressbar(box, mode="determinate", maximum=100)
+        self.update_btn.state(["disabled"])
+        self.notes_btn.state(["disabled"])
+
+    def _checked_text(self) -> str:
+        from updater.controller import describe_check_time
+
+        return f"Last checked: {describe_check_time(self.updater.state.last_check)}"
+
+    def _set_update_status(self, text: str, color: str = "") -> None:
+        self.upd_status_var.set(text)
+        self.upd_status.configure(foreground=color)
+
+    def _show_previous_update(self, args: list[str]) -> None:
+        outcome = self.updater.resolve_previous_update(_arg_value(args, "--after-update"),
+                                                       _arg_value(args, "--update-failed"))
+        if outcome is None:
+            return
+        self._set_update_status(outcome["message"], "#2e9e4f" if outcome["ok"] else "#c4453a")
+        if not outcome["ok"]:
+            self.after(400, lambda: messagebox.showerror(APP_NAME, outcome["message"], parent=self))
+
+    def _on_check_updates(self) -> None:
+        if not self.updater.check_now():
+            logger.info("An update check or download is already running")
+
+    def _on_update_event(self, event: str, payload) -> None:
+        from updater import checker
+
+        if event == "checking":
+            self.check_btn.state(["disabled"])
+            self._set_update_status("Checking for updates...")
+        elif event == "checked":
+            r = payload
+            self.check_btn.state(["!disabled"])
+            self.upd_checked_var.set(self._checked_text())
+            self.notes_btn.state(["!disabled"] if r.release_notes else ["disabled"])
+            self.update_btn.state(["!disabled"] if r.update_available else ["disabled"])
+            if r.status == checker.AVAILABLE and r.mandatory:
+                self._set_update_status(f"Update required: version {r.latest} (this version is no longer supported)",
+                                        "#c4453a")
+                if not self._mandatory_warned:
+                    self._mandatory_warned = True
+                    messagebox.showwarning(APP_NAME, f"Version {r.latest} of {APP_NAME} is required. "
+                                           "Click Update Now in the Updates section.", parent=self)
+            elif r.status == checker.AVAILABLE:
+                self._set_update_status(f"An update is available: version {r.latest}", "#0f7c74")
+            elif r.status == checker.UP_TO_DATE:
+                self._set_update_status("Up to date", "#2e9e4f")
+            elif r.status == checker.NO_RELEASE:
+                self._set_update_status("No releases have been published yet")
+            elif r.status == checker.NO_PACKAGE:
+                self._set_update_status(r.error or "No update for this computer", "#e5a50a")
+            else:
+                self._set_update_status("Could not check for updates (offline?). The agent works as usual.",
+                                        "#e5a50a")
+        elif event == "progress":
+            done, total = payload
+            if not self.upd_progress.winfo_ismapped():
+                self.upd_progress.pack(fill="x", pady=(6, 0))
+            self.upd_progress.configure(value=(100 * done / total) if total else 0)
+            self._set_update_status(f"Downloading... {done / 2**20:.0f} of {total / 2**20:.0f} MB")
+        elif event == "downloaded":
+            self.upd_progress.configure(value=100)
+            self._set_update_status("Downloaded and verified. Installing...")
+            self._continue_update()
+        elif event == "error":
+            self.upd_progress.pack_forget()
+            self._update_buttons_idle()
+            self._set_update_status(str(payload), "#c4453a")
+
+    def _update_buttons_idle(self) -> None:
+        r = self.updater.result
+        self.check_btn.state(["!disabled"])
+        self.update_btn.state(["!disabled"] if r is not None and r.update_available else ["disabled"])
+
+    def _blocker(self) -> str | None:
+        """Why the agent can't be closed for an update right now (recording,
+        clips still copying), or None."""
+        if self.agent_state != "running":
+            return None
+        srv = sys.modules.get("agent_server")
+        try:
+            return srv.manager.update_blocker()
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _on_update_now(self) -> None:
+        r = self.updater.result
+        if r is None or not r.update_available:
+            return
+        reason = self.updater.why_not()
+        if reason:
+            if messagebox.askyesno(APP_NAME, f"{reason}\n\nOpen the download page?", parent=self):
+                import agent_info
+
+                webbrowser.open(f"https://github.com/{agent_info.GITHUB_REPOSITORY}/releases/latest")
+            return
+        blocker = self._blocker()
+        if blocker:
+            messagebox.showwarning(APP_NAME, f"Can't update right now. {blocker}", parent=self)
+            return
+        running = self.agent_state == "running"
+        notes = (r.release_notes or "").strip()
+        if len(notes) > 700:
+            notes = notes[:700].rstrip() + " ..."
+        question = (f"Update {APP_NAME} from {self.updater.installed} to {r.latest}?\n\n"
+                    f"{APP_NAME} will close{', stopping the agent,' if running else ''} install the update "
+                    f"and open again{' with the agent started' if running else ''}. "
+                    "Your recordings and settings are kept."
+                    + (" Ubuntu will ask for your password." if self.updater.kind == "deb" else "")
+                    + (f"\n\nWhat's new:\n{notes}" if notes else ""))
+        if not messagebox.askyesno(APP_NAME, question, parent=self):
+            return
+        self.check_btn.state(["disabled"])
+        self.update_btn.state(["disabled"])
+        if not self.updater.download():
+            self._update_buttons_idle()
+            self._set_update_status("Another update task is running; try again in a moment.", "#e5a50a")
+
+    def _continue_update(self) -> None:
+        """The installer is downloaded and verified: stop the agent if
+        needed, then hand over to the installer."""
+        blocker = self._blocker()  # a recording may have started during the download
+        if blocker:
+            self.upd_progress.pack_forget()
+            self._update_buttons_idle()
+            self._set_update_status(f"Update downloaded. {blocker} Then click Update Now again.", "#e5a50a")
+            return
+        if self.agent_state in ("running", "starting"):
+            self._install_after_stop = True
+            self._on_stop()
+        else:
+            self._install_update(resume=False)
+
+    def _install_update(self, resume: bool) -> None:
+        from updater.apply import InstallError
+
+        try:
+            self.updater.install(resume_agent=resume)
+        except InstallError as exc:
+            logger.error("Update could not be installed: %s", exc)
+            self.upd_progress.pack_forget()
+            self._update_buttons_idle()
+            self._set_update_status(str(exc), "#c4453a")
+            if resume:
+                self._set_state("starting")
+                self.runner.start()  # put the agent back the way it was
+            return
+        self._set_update_status("Installing the update; GoPro Agent will open again in a moment...")
+        self.after(300, self._destroy)
+
+    def _show_release_notes(self) -> None:
+        r = self.updater.result
+        if r is None or not r.release_notes:
+            return
+        win = tk.Toplevel(self)
+        win.title(f"What's new in {APP_NAME} {r.latest}")
+        win.geometry("560x360")
+        text = ScrolledText(win, wrap="word", font=("Segoe UI", 10), borderwidth=0)
+        text.pack(fill="both", expand=True, padx=10, pady=10)
+        when = f"Released {r.released_at[:10]}\n\n" if r.released_at else "\n"
+        text.insert("1.0", f"Version {r.latest}\n{when}{r.release_notes}")
+        text.configure(state="disabled")
+        ttk.Button(win, text="Close", command=win.destroy).pack(pady=(0, 10))
 
     def _refresh_info(self) -> None:
         if self.agent_state == "running":
@@ -507,6 +740,58 @@ def _no_gui_reason() -> str | None:
     return None
 
 
+def self_test() -> int:
+    """`GoProAgent --self-test`: imports everything the app needs, without
+    opening a window or starting the server. Setup runs it on a new version
+    BEFORE it replaces the installed one (installer.self_test)."""
+    try:
+        configure_ffmpeg()
+        import agent_server  # noqa: F401
+        import autostart  # noqa: F401
+        import camera_manager  # noqa: F401
+        import installer  # noqa: F401
+        import retention  # noqa: F401
+        from updater import apply, checker, controller  # noqa: F401
+        from updater.trusted_keys import TRUSTED_KEYS
+
+        if not TRUSTED_KEYS:
+            raise RuntimeError("no trusted update signing keys")
+        return 0
+    except Exception:  # noqa: BLE001
+        import traceback
+
+        detail = traceback.format_exc()
+        with contextlib.suppress(OSError):
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            (DATA_DIR / "self-test.log").write_text(detail, encoding="utf-8")
+        if sys.stdout is not None:
+            print(detail)
+        return 1
+
+
+def _start_headless_updates(args: list[str]) -> None:
+    """Headless mode has no Update Now button: check periodically and log
+    what to do when an update exists."""
+    from updater import checker
+    from updater.controller import UpdateController
+
+    def on_event(event: str, payload) -> None:
+        if event == "checked" and payload.status == checker.AVAILABLE:
+            import agent_info
+
+            logger.warning("%s %s is available%s (installed: %s). Open the GoPro Agent window and click "
+                           "Update Now, or download it from https://github.com/%s/releases/latest",
+                           APP_NAME, payload.latest, " and REQUIRED" if payload.mandatory else "",
+                           payload.installed, agent_info.GITHUB_REPOSITORY)
+
+    try:
+        ctl = UpdateController(notify=on_event)
+        ctl.resolve_previous_update(_arg_value(args, "--after-update"), _arg_value(args, "--update-failed"))
+        ctl.start_periodic()
+    except Exception:  # noqa: BLE001 - updates must never stop the agent from running
+        logger.exception("Update checks are unavailable")
+
+
 def run_headless(reason: str = "") -> None:
     """Runs the agent without a window: logs to the console and agent.log;
     stop it with Ctrl+C."""
@@ -528,6 +813,7 @@ def run_headless(reason: str = "") -> None:
     if reason:
         logger.info("Running without a window: %s. Press Ctrl+C to stop.", reason)
     configure_ffmpeg()
+    _start_headless_updates(sys.argv[1:])
     import agent_server  # after configure_ffmpeg(), which sets FFMPEG_PATH
 
     agent_server.main()
@@ -581,6 +867,8 @@ def handle_uninstall(args: list[str]) -> bool:
 
 def main() -> None:
     args = sys.argv[1:]
+    if "--self-test" in args:
+        sys.exit(self_test())
     if "--version" in args:
         from version import __version__
 
