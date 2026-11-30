@@ -46,8 +46,8 @@ jobs:
       make_latest: ${{ steps.info.outputs.make_latest }}
       publish: ${{ steps.mode.outputs.publish }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - name: List existing releases
@@ -75,8 +75,8 @@ jobs:
         os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - run: python -m pip install --disable-pip-version-check -r requirements.txt
@@ -89,8 +89,8 @@ jobs:
     env:
       VERSION: ${{ needs.check.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - name: Install build tools
@@ -100,8 +100,10 @@ jobs:
       - name: Test-install on a clean Windows and check the running version
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $setup = "dist\GoProAgent-Setup-$env:VERSION.exe"
-          if (-not (Test-Path $setup)) { throw "$setup was not built" }
+          $app = "$env:LOCALAPPDATA\Programs\GoProAgent"
+          $data = "$HOME\.signlanguage-agent"
           # Wait for Setup itself only: -Wait would also wait for the agent it starts.
           function Invoke-Setup([string[]]$SetupArgs) {
             $p = Start-Process $setup -ArgumentList $SetupArgs -PassThru
@@ -109,21 +111,34 @@ jobs:
             if (-not $p.WaitForExit(300000)) { $p.Kill(); throw "Setup $SetupArgs did not finish in 5 minutes" }
             return $p.ExitCode
           }
-          $rc = Invoke-Setup @('--install','--quiet','--headless')
-          if ($rc -ne 0) { Get-Content "$HOME\.signlanguage-agent\setup.log" -ErrorAction SilentlyContinue; throw "Setup exited with $rc" }
-          $installed = (Get-Content "$env:LOCALAPPDATA\Programs\GoProAgent\version.txt").Trim()
-          if ($installed -ne $env:VERSION) { throw "version.txt says $installed, expected $env:VERSION" }
-          $health = $null
-          foreach ($i in 1..30) {
-            try { $health = Invoke-RestMethod http://127.0.0.1:8787/health -TimeoutSec 2; break } catch { Start-Sleep 2 }
+          try {
+            if (-not (Test-Path $setup)) { throw "$setup was not built" }
+            $rc = Invoke-Setup @('--install','--quiet','--headless')
+            if ($rc -ne 0) { throw "Setup --install exited with $rc" }
+            $installed = (Get-Content "$app\version.txt").Trim()
+            if ($installed -ne $env:VERSION) { throw "version.txt says $installed, expected $env:VERSION" }
+            $health = $null
+            foreach ($i in 1..30) {
+              try { $health = Invoke-RestMethod http://127.0.0.1:8787/health -TimeoutSec 2; break } catch { Start-Sleep 2 }
+            }
+            if ($null -eq $health) { throw "the installed agent did not answer on 127.0.0.1:8787" }
+            if ($health.version -ne $env:VERSION) { throw "the running agent reports $($health.version), expected $env:VERSION" }
+            Write-Host "Installed agent is running and reports version $($health.version)"
+            $rc = Invoke-Setup @('--uninstall','--quiet')
+            if ($rc -ne 0) { throw "Setup --uninstall exited with $rc" }
+            # Windows removes the folder shortly AFTER Setup exits (a running exe can't delete itself).
+            foreach ($i in 1..30) { if (-not (Test-Path "$app\GoProAgent.exe")) { break }; Start-Sleep 1 }
+            if (Test-Path "$app\GoProAgent.exe") { throw "uninstall left the app behind after 30 s" }
+            Write-Host "Uninstalled cleanly"
+          } catch {
+            # Annotations are visible on the run page without opening the log.
+            Write-Host "::error title=Windows test-install::$($_.Exception.Message)"
+            foreach ($f in 'setup.log','self-test.log','agent.log') {
+              if (Test-Path "$data\$f") { Write-Host "----- $f"; Get-Content "$data\$f" -Tail 60 }
+            }
+            exit 1
           }
-          if ($null -eq $health) { Get-Content "$HOME\.signlanguage-agent\agent.log" -Tail 50 -ErrorAction SilentlyContinue; throw "installed agent did not answer on :8787" }
-          if ($health.version -ne $env:VERSION) { throw "running agent reports $($health.version), expected $env:VERSION" }
-          Write-Host "Installed agent is running and reports version $($health.version)"
-          $rc = Invoke-Setup @('--uninstall','--quiet')
-          if ($rc -ne 0) { throw "uninstall exited with $rc" }
-          if (Test-Path "$env:LOCALAPPDATA\Programs\GoProAgent\GoProAgent.exe") { throw "uninstall left the app behind" }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows-setup
           path: dist/GoProAgent-Setup-${{ env.VERSION }}.exe
@@ -137,21 +152,24 @@ jobs:
     env:
       VERSION: ${{ needs.check.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build in Debian 11 (glibc 2.31) with Docker
         env:
           DEB_MAINTAINER: "${{ github.repository_owner }} <${{ github.repository_owner }}@users.noreply.github.com>"
           DEB_HOMEPAGE: "https://github.com/${{ github.repository }}"
-        run: ./build-deb.sh
+        run: bash ./build-deb.sh
       - name: Test-install on a clean Ubuntu 22.04 (install, open, upgrade, uninstall)
         run: |
           deb="goproagent_${VERSION}_amd64.deb"
           test -f "dist/$deb"
           docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/packaging/linux:/t:ro" ubuntu:22.04 \
             bash /t/test-deb.sh "/dist/$deb" | tee deb-test.log
-          grep -q '^PASS' deb-test.log
-          if grep -q '^FAIL' deb-test.log; then echo "::error::Ubuntu install test failed"; exit 1; fi
-      - uses: actions/upload-artifact@v4
+          if ! grep -q '^PASS' deb-test.log; then echo "::error title=Ubuntu install test::the test did not run (see log)"; exit 1; fi
+          if grep -q '^FAIL' deb-test.log; then
+            grep '^FAIL' deb-test.log | sed 's/^/::error title=Ubuntu install test::/'
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v7
         with:
           name: linux-deb
           path: dist/goproagent_${{ env.VERSION }}_amd64.deb
@@ -169,11 +187,11 @@ jobs:
       TAG: ${{ needs.check.outputs.tag }}
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
@@ -190,7 +208,7 @@ jobs:
         run: python tools/release_manifest.py verify --dist dist
       - name: Release notes
         run: python tools/ci_release.py notes --manifest dist/manifest.json --out notes.md
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-assets
           path: |
