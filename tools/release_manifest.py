@@ -67,11 +67,13 @@ def changelog_notes(version: str, root: Path = ROOT) -> str | None:
 
 
 def build_manifest(dist: Path, tag: str, version: str, config: dict, notes: str | None,
-                   repository: str, released_at: str | None = None) -> dict:
+                   repository: str, released_at: str | None = None, test_build: bool = False) -> dict:
     v = Version(version)
     expected_tag = tag_for(agent_info.AGENT_ID, version)
     if tag != expected_tag:
         raise ReleaseError(f"Tag {tag!r} does not match version.py ({version}); expected {expected_tag!r}")
+    if notes is None and test_build:
+        notes = "Test build (not published)."
     if notes is None:
         if not v.is_prerelease:
             raise ReleaseError(f"CHANGELOG.md has no '## {version}' section; stable releases need release notes")
@@ -134,7 +136,7 @@ def cmd_build(args: argparse.Namespace) -> None:
     dist, out = Path(args.dist), Path(args.out or args.dist)
     out.mkdir(parents=True, exist_ok=True)
     m = build_manifest(dist, args.tag, __version__, load_config(), changelog_notes(__version__),
-                       args.repository or agent_info.GITHUB_REPOSITORY)
+                       args.repository or agent_info.GITHUB_REPOSITORY, test_build=args.test_build)
     seed = _private_seed()
     if seed is not None:
         m["signing"] = {"algorithm": "ed25519", "key_id": mf.key_id(ed25519.public_key(seed))}
@@ -199,6 +201,7 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--out")
     b.add_argument("--repository", help="owner/name (default: agent_info.GITHUB_REPOSITORY)")
     b.add_argument("--require-signature", action="store_true")
+    b.add_argument("--test-build", action="store_true", help="allow missing release notes (nothing is published)")
     v = sub.add_parser("verify")
     v.add_argument("--dist", required=True)
     k = sub.add_parser("keygen")

@@ -47,6 +47,24 @@ class ReleaseInfo(unittest.TestCase):
         info = release_info("2.4.0-beta.1", "push", "gopro-agent-v2.4.0-beta.1", ["gopro-agent-v2.3.0"], None)
         self.assertEqual((info["prerelease"], info["make_latest"]), ("true", "false"))
 
+    def test_test_build_warns_instead_of_failing(self):
+        # Manual run with "publish" unticked: nothing is published, so release-only rules don't block it.
+        info = release_info("2.2.1", "workflow_dispatch", "main", ["gopro-agent-v2.2.1"], None, test_build=True)
+        self.assertEqual(info["version"], "2.2.1")
+        # ...but a tag push (always publishes) still enforces them.
+        with self.assertRaises(CheckFailed):
+            release_info("2.2.1", "push", "gopro-agent-v2.2.1", [], None, test_build=False)
+
+    def test_cli_test_build_prints_outputs(self):
+        import contextlib
+        import io
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            rc = ci_release.main(["info", "--event", "workflow_dispatch", "--ref-name", "main", "--test-build"])
+        self.assertEqual(rc, 0)
+        self.assertRegex(out.getvalue(), r"(?m)^version=\d")
+
     def test_final_after_beta(self):
         info = release_info("2.4.0", "push", "gopro-agent-v2.4.0",
                             ["gopro-agent-v2.3.0", "gopro-agent-v2.4.0-beta.2"], NOTES)

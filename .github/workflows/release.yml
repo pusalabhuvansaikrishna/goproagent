@@ -35,6 +35,12 @@ concurrency:
 env:
   PYTHON_VERSION: "3.12"
 
+# bash -eo pipefail everywhere (also on Windows runners): a failing command
+# inside a pipe must fail the step.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   check:
     name: Check version
@@ -54,9 +60,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release list --repo "$GITHUB_REPOSITORY" --limit 500 --json tagName --jq '.[].tagName' > existing-tags.txt
-      - name: Check the version may be released
-        id: info
-        run: python tools/ci_release.py info --event "$GITHUB_EVENT_NAME" --ref-name "$GITHUB_REF_NAME" --existing-tags existing-tags.txt | tee -a "$GITHUB_OUTPUT"
       - name: Publish or test build?
         id: mode
         run: |
@@ -64,7 +67,20 @@ jobs:
             echo "publish=true" >> "$GITHUB_OUTPUT"
           else
             echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "Test build: nothing will be published."
           fi
+      - name: Check the version may be released
+        id: info
+        env:
+          PUBLISH: ${{ steps.mode.outputs.publish }}
+        run: |
+          flags=()
+          [ "$PUBLISH" = "true" ] || flags+=(--test-build)
+          python tools/ci_release.py info --event "$GITHUB_EVENT_NAME" --ref-name "$GITHUB_REF_NAME" \
+            --existing-tags existing-tags.txt "${flags[@]}" > info.txt
+          cat info.txt
+          grep -q '^version=.\+' info.txt || { echo "::error::Could not determine the version"; exit 1; }
+          cat info.txt >> "$GITHUB_OUTPUT"
 
   test:
     name: Tests (${{ matrix.os }})
@@ -198,12 +214,16 @@ jobs:
       - name: Build and sign the manifest
         env:
           AGENT_SIGNING_KEY: ${{ secrets.AGENT_SIGNING_KEY }}
+          PUBLISH: ${{ needs.check.outputs.publish }}
         run: |
           if [ -z "$AGENT_SIGNING_KEY" ]; then
             echo "::error::The AGENT_SIGNING_KEY secret is not set (Settings > Secrets and variables > Actions). See docs/RELEASING.md."
             exit 1
           fi
-          python tools/release_manifest.py build --dist dist --tag "$TAG" --repository "$GITHUB_REPOSITORY" --require-signature
+          flags=()
+          [ "$PUBLISH" = "true" ] || flags+=(--test-build)
+          python tools/release_manifest.py build --dist dist --tag "$TAG" --repository "$GITHUB_REPOSITORY" \
+            --require-signature "${flags[@]}"
       - name: Verify signature and checksums with the key built into the agent
         run: python tools/release_manifest.py verify --dist dist
       - name: Release notes

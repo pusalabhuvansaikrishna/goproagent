@@ -34,22 +34,30 @@ class CheckFailed(Exception):
 
 
 def release_info(version: str, event: str, ref_name: str, existing_tags: list[str],
-                 notes: str | None) -> dict[str, str]:
+                 notes: str | None, test_build: bool = False) -> dict[str, str]:
+    """test_build=True (manual run with "publish" unticked): nothing will be
+    published, so the release-only rules (new version, release notes) are
+    reported as warnings instead of stopping the build."""
     v = Version(version)
     tag = tag_for(agent_info.AGENT_ID, version)
     if event == "push" and ref_name != tag:
         raise CheckFailed(f"Tag {ref_name!r} does not match version.py ({version}); expected {tag!r}. "
                           f"Update version.py, commit, and tag that commit.")
+    problems = []
     if tag in existing_tags:
-        raise CheckFailed(f"{tag} already has a GitHub Release (or a leftover draft). Releases are never "
-                          f"replaced: raise the version in version.py, or delete the draft first.")
+        problems.append(f"{tag} already has a GitHub Release (or a leftover draft). Releases are never "
+                        f"replaced: raise the version in version.py, or delete the draft first.")
     released = [x for x in (version_from_tag(agent_info.AGENT_ID, t) for t in existing_tags) if x is not None]
     newer = [x for x in released if x >= v]
-    if newer:
-        raise CheckFailed(f"{version} is not newer than the already released {max(newer)}; "
-                          f"installed agents would never update to it.")
+    if newer and tag not in existing_tags:
+        problems.append(f"{version} is not newer than the already released {max(newer)}; "
+                        f"installed agents would never update to it.")
     if notes is None and not v.is_prerelease:
-        raise CheckFailed(f"CHANGELOG.md has no '## {version}' section; stable releases need release notes.")
+        problems.append(f"CHANGELOG.md has no '## {version}' section; stable releases need release notes.")
+    if problems and not test_build:
+        raise CheckFailed(" ".join(problems))
+    for p in problems:
+        print(f"::warning::Test build only (would block a release): {p}", file=sys.stderr)
     newest_stable = max((x for x in released if not x.is_prerelease), default=None)
     make_latest = not v.is_prerelease and (newest_stable is None or v > newest_stable)
     return {
@@ -92,6 +100,7 @@ def main(argv: list[str] | None = None) -> int:
     i.add_argument("--event", required=True)
     i.add_argument("--ref-name", default="")
     i.add_argument("--existing-tags", help="file with one existing release tag per line")
+    i.add_argument("--test-build", action="store_true", help="nothing will be published: warn instead of fail")
     n = sub.add_parser("notes")
     n.add_argument("--manifest", required=True)
     n.add_argument("--out", required=True)
@@ -102,7 +111,8 @@ def main(argv: list[str] | None = None) -> int:
             tags = []
             if args.existing_tags:
                 tags = [t.strip() for t in Path(args.existing_tags).read_text(encoding="utf-8").splitlines() if t.strip()]
-            info = release_info(__version__, args.event, args.ref_name, tags, changelog_notes(__version__))
+            info = release_info(__version__, args.event, args.ref_name, tags, changelog_notes(__version__),
+                                test_build=args.test_build)
             for k, val in info.items():
                 print(f"{k}={val}")
         else:
