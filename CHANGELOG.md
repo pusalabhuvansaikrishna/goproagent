@@ -23,3 +23,5 @@ pipeline refuses stable releases without one. Beta releases
 - Releases are built, tested on clean Windows and Ubuntu machines, signed and
   published automatically by GitHub Actions (`publish.bat`).
 - Ubuntu packages of beta versions now sort before the final release.
+- Windows: uninstalling now removes the app folder (earlier versions left
+  it behind). Recordings are still kept.
