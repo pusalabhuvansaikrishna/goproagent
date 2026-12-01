@@ -493,6 +493,28 @@ def install(payload: Path, service: bool = False) -> str:
     return f"{APP_NAME} {verb} {how}"
 
 
+def _remove_windows_install_dir() -> None:
+    """Deletes the app folder. Setup runs from elsewhere and deletes it right
+    away (retrying while a just-stopped agent or antivirus releases files);
+    the installed exe (Settings > Apps) can't delete itself while running, so
+    it leaves a detached cmd to do it once this process has exited."""
+    target = install_dir()
+    me = Path(sys.executable).resolve()
+    if target.resolve() not in me.parents:
+        for _ in range(20):
+            shutil.rmtree(target, ignore_errors=True)
+            if not target.exists():
+                return
+            time.sleep(0.5)
+        logger.warning("Could not remove all of %s yet -- retrying after exit", target)
+    # Passed as ONE string: with a list, subprocess escapes the inner quotes as
+    # \" which cmd.exe doesn't understand, so rmdir got a broken path.
+    script = (f'for /l %i in (1,1,30) do @if exist "{target}" '
+              f'(ping -n 2 127.0.0.1 >nul & rmdir /s /q "{target}" 2>nul)')
+    subprocess.Popen(f'cmd /d /c "{script}"',
+                     creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NO_WINDOW, close_fds=True)
+
+
 def uninstall() -> str:
     exe = installed_exe()
     stop_installed()
@@ -514,11 +536,7 @@ def uninstall() -> str:
         windows_start_menu_shortcut().unlink(missing_ok=True)
         windows_desktop_shortcut().unlink(missing_ok=True)
         _remove_stray_desktop_shortcut()
-        # A running .exe can't delete itself: remove the folder once we've exited.
-        subprocess.Popen(
-            ["cmd", "/c", f'ping -n 3 127.0.0.1 >nul & rmdir /s /q "{install_dir()}"'],
-            creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NO_WINDOW, close_fds=True,
-        )
+        _remove_windows_install_dir()
     else:
         paths = linux_paths()
         if paths["service"].exists():
