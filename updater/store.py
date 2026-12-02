@@ -64,8 +64,10 @@ class Settings:
             s.auto_check = raw["auto_check"]
         with contextlib.suppress(TypeError, ValueError):
             s.check_interval_hours = max(MIN_INTERVAL_HOURS, float(raw.get("check_interval_hours", s.check_interval_hours)))
-        if isinstance(raw.get("api_url"), str) and raw["api_url"].startswith("https://"):
-            s.api_url = raw["api_url"]
+        saved_url = raw.get("api_url")
+        if (isinstance(saved_url, str) and saved_url.startswith("https://")
+                and saved_url.rstrip("/") not in agent_info.LEGACY_UPDATE_API_URLS):
+            s.api_url = saved_url
         # Environment overrides win (IT deployments, testing).
         env = os.environ
         if env.get("GOPRO_AGENT_UPDATE_CHANNEL") in CHANNELS:
@@ -79,7 +81,12 @@ class Settings:
         return s
 
     def save(self, data_dir: Path = DATA_DIR) -> None:
-        _write_json(data_dir / SETTINGS_FILE, asdict(self))
+        data = asdict(self)
+        # Only persist a custom URL: storing the default would pin this
+        # install to it and hide a future change of agent_info.UPDATE_API_URL.
+        if data["api_url"] == agent_info.UPDATE_API_URL or data["api_url"] in agent_info.LEGACY_UPDATE_API_URLS:
+            data.pop("api_url")
+        _write_json(data_dir / SETTINGS_FILE, data)
 
 
 @dataclass
