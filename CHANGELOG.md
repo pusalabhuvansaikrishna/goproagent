@@ -8,6 +8,12 @@ Add a `## <version>` section **before** tagging a stable release; the
 pipeline refuses stable releases without one. Beta releases
 (`2.3.0-beta.1`) may have their own section, but don't need one.
 
+## 2.3.1
+
+- The website moved to <https://drishti.iiit.ac.in/isl/>. Update checks now
+  use the new address (`https://drishti.iiit.ac.in/isl/api`). Agents that
+  saved the old address switch to the new one automatically.
+
 ## 2.3.0
 
 - **Automatic updates.** The new Updates section shows the installed and
