@@ -5,10 +5,25 @@ Exposes, on ws://localhost:8787 / http://localhost:8787 :
   GET  /storage                         -> recordings folder size, free disk space
                                             (level "ok" | "warning" | "critical") and the
                                             retention settings (see agent_settings.py)
-  POST /takes/<takeId>/uploaded         -> the web app MUST call this after the backend
-                                            accepted an upload: {"clips": [{"cameraId",
-                                            "filename"}]}. Only confirmed clips are ever
-                                            deleted (see retention.py).
+  POST /takes/<takeId>/uploaded         -> for uploads the WEB APP did itself: call this
+                                            after the backend accepted one: {"clips":
+                                            [{"cameraId", "filename"}]}. Only confirmed clips
+                                            are ever deleted (see retention.py). Not needed
+                                            for POST /uploads below -- the agent confirms
+                                            those itself once the backend verified them.
+  POST /uploads                         -> upload ORIGINAL clips to the backend in the
+                                            background, resumably (see uploader.py):
+                                            {"backendUrl", "token", "sessionId",
+                                            "transcriptionId", "takeId", "isValid",
+                                            "clips": [{"cameraId", "filename", "angle",
+                                            "camera": {...}}]} -> {"uploads": [...]}
+  GET  /uploads[?takeId=&sessionId=]    -> {"uploads": [{id, uploadId, status, sentBytes,
+                                            totalBytes, retries, error, ...}]}; status is
+                                            queued | waiting | hashing | uploading | retrying
+                                            | paused | verifying | completed | failed |
+                                            cancelled
+  POST /uploads/<id>/pause|resume|cancel -> control one upload ("resume" also retries a
+                                            failed one)
   GET  /cameras                         -> connected cameras (REST)
   GET  /cameras/status                  -> battery/charging/storage for EVERY connected
                                             camera: {camId: {batteryPercent, batteryBars,
@@ -34,13 +49,14 @@ Exposes, on ws://localhost:8787 / http://localhost:8787 :
   GET  /ws                              -> WebSocket control channel
   GET  /media/<take>/<cam>/<file>       -> downloaded preview clips (legacy/local copies)
   GET  /media/stream/<camId>            -> serves a recorded clip with byte-range support
-                                            so <video> seeking works. If a browser-friendly
-                                            H.264 copy ("<clip>_web.mp4", made by
-                                            camera_manager after each download) exists, it
-                                            is served from disk -- waiting for it if the
-                                            download/conversion is still running. Otherwise
-                                            it falls back to proxying the original file off
-                                            the GoPro's own local webserver.
+                                            so <video> seeking works. Serves, whichever
+                                            exists first: the browser-friendly H.264 copy
+                                            ("<clip>_web.mp4"), or the small quick-look copy
+                                            ("<clip>_lrv.mp4", ready within moments of the
+                                            recording ending) -- waiting for one of them if
+                                            the clip is still being prepared. Otherwise it
+                                            falls back to proxying the original file off the
+                                            GoPro's own local webserver.
   GET  /stream/<camId>                  -> live MJPEG preview (multipart/x-mixed-replace),
                                             only while a preview is active for that camera
 
@@ -70,6 +86,9 @@ WebSocket messages TO the browser:
   {"type": "clipFailed", "takeId", "attemptIndex", "cameraId", "filename", "error"}
                                                  -- a clip turned out empty/truncated/not
                                                     copied AFTER recordingComplete was sent
+  {"type": "uploadProgress", "upload": {...}}
+                                                 -- one background upload changed (same
+                                                    object as in GET /uploads)
   {"type": "cameraError", "cameraId", "message"}
                                                  -- camera refuses wired control (message
                                                     says how to fix it); message null = fixed
@@ -102,8 +121,10 @@ from aiohttp import WSMsgType, web
 
 import agent_info
 from updater import status as update_status
-from camera_manager import MJPEG_BOUNDARY, PHOTOS_STAGING_DIR, RECORDINGS_DIR, CameraManager
-from cors import apply_cors_headers, cors_middleware
+from agent_settings import DATA_DIR
+from camera_manager import MJPEG_BOUNDARY, PHOTOS_STAGING_DIR, RECORDINGS_DIR, CameraManager, make_web_proxy
+from cors import apply_cors_headers, cors_middleware, is_origin_allowed
+from uploader import UploadJob, UploadManager
 
 # Standard GoPro local webserver layout: recorded files live under
 # DCIM/<folder>/<file>, and Segment.camera_path already stores the
@@ -166,6 +187,46 @@ async def broadcast(event: dict) -> None:
 
 
 manager = CameraManager(on_event=broadcast)
+
+UPLOADS_STATE_DIR = DATA_DIR / "uploads"
+# How long an upload waits for a clip's browser-playable copy to be converted
+# before going ahead with the original alone.
+UPLOAD_PREVIEW_WAIT_S = 30 * 60
+
+
+async def _preview_for_upload(job: UploadJob, original: Path) -> Path | None:
+    """The browser-playable copy to send along with an original, or None.
+    Waits for a conversion that is still running, and makes the copy itself
+    if it is missing (e.g. the agent was restarted mid-conversion)."""
+    waited = 0.0
+    while manager.proxy_pending(job.camera_id, job.filename) and waited < UPLOAD_PREVIEW_WAIT_S:
+        await asyncio.sleep(2.0)
+        waited += 2.0
+    proxy = original.with_name(original.stem + "_web.mp4")
+    if proxy.is_file() and proxy.stat().st_size > 1024:
+        return proxy
+    if manager.proxy_pending(job.camera_id, job.filename):
+        return None
+    try:
+        return await make_web_proxy(original)
+    except Exception:  # noqa: BLE001 -- the original must still be uploaded
+        logger.exception("Could not make a browser copy of %s", original)
+        return None
+
+
+async def _upload_verified(job: UploadJob) -> None:
+    """The backend verified this clip's checksum: only now may retention
+    consider the local copy uploaded."""
+    await manager.mark_uploaded(job.take_id, [(job.camera_id, job.filename)])
+
+
+uploads = UploadManager(
+    RECORDINGS_DIR, UPLOADS_STATE_DIR, manager.settings, on_event=broadcast,
+    ensure_preview=_preview_for_upload,
+    on_completed=_upload_verified,
+    origin_allowed=is_origin_allowed,
+    is_busy=lambda job: manager.is_downloading(job.take_id, job.camera_id, job.filename),
+)
 
 
 async def ws_handler(request: web.Request) -> web.WebSocketResponse:
@@ -250,6 +311,10 @@ async def health_handler(_request: web.Request) -> web.Response:
         "update": update_status.snapshot(),
         "cameras": len(manager.cameras), "state": manager.state,
         "diskFreeGB": disk.get("freeGB"), "diskLevel": disk.get("level"),
+        # Lets the web app tell an agent that can upload originals by itself
+        # (POST /uploads) from an older one.
+        "features": ["resumableUpload"],
+        "activeUploads": uploads.active_count(),
     })
 
 
@@ -283,6 +348,44 @@ async def take_uploaded_handler(request: web.Request) -> web.Response:
     result = await manager.mark_uploaded(take_id, [(c["cameraId"], c["filename"]) for c in clips])
     status = 400 if result["invalid"] and not result["marked"] else 200
     return web.json_response(result, status=status)
+
+
+async def uploads_enqueue_handler(request: web.Request) -> web.Response:
+    """Queues original clips for background upload to the backend. See uploader.py."""
+    try:
+        body = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return web.json_response({"error": "Body must be JSON"}, status=400)
+    try:
+        queued = await uploads.enqueue(body)
+    except ValueError as exc:
+        return web.json_response({"error": str(exc)}, status=400)
+    return web.json_response({"uploads": queued})
+
+
+async def uploads_list_handler(request: web.Request) -> web.Response:
+    return web.json_response({
+        "uploads": uploads.list_jobs(
+            take_id=request.query.get("takeId") or None,
+            session_id=request.query.get("sessionId") or None,
+        ),
+        "settings": {
+            "concurrentVideos": uploads.max_videos,
+            "parallelChunks": uploads.parallel_chunks,
+        },
+    })
+
+
+async def uploads_action_handler(request: web.Request) -> web.Response:
+    action = {"pause": uploads.pause, "resume": uploads.resume, "cancel": uploads.cancel}.get(
+        request.match_info["action"]
+    )
+    if action is None:
+        return web.json_response({"error": "Unknown action"}, status=404)
+    try:
+        return web.json_response(await action(request.match_info["uploadId"]))
+    except KeyError:
+        return web.json_response({"error": "Unknown upload"}, status=404)
 
 
 async def cameras_handler(_request: web.Request) -> web.Response:
@@ -422,10 +525,14 @@ async def stream_clip_handler(request: web.Request) -> web.StreamResponse:
        disk, it is served from there (FileResponse handles byte ranges, so
        <video> seeking works). GoPro originals are usually HEVC 4K, which
        browsers often show as a black screen.
-    2. If that copy is still being downloaded/converted, the request waits
-       for it (up to WEB_PROXY_WAIT_S) instead of hitting the camera, which
-       is busy being downloaded from and cannot serve both at once.
-    3. Otherwise (unknown clip, conversion failed, wait timed out) it falls
+    2. Otherwise, if the small quick-look copy ("<clip>_lrv.mp4") is there,
+       that is served. It is ready moments after the recording stops, long
+       before the 4K original has been copied and converted, so the review
+       screen no longer has to wait for either.
+    3. If neither exists yet, the request waits for whichever comes first
+       (up to WEB_PROXY_WAIT_S) instead of hitting the camera, which is busy
+       being downloaded from and cannot serve both at once.
+    4. Otherwise (unknown clip, conversion failed, wait timed out) it falls
        back to proxying the original off the GoPro's own local webserver.
 
     Expects the camera's own relative path (folder + filename, e.g.
@@ -445,17 +552,30 @@ async def stream_clip_handler(request: web.Request) -> web.StreamResponse:
 
     # Prefer the browser-friendly local H.264 copy over streaming the HEVC
     # original from the camera.
-    proxy_file = manager.find_web_proxy(camera_id, camera_path)
-    if proxy_file is None and manager.proxy_pending(camera_id, camera_path):
+    def local_copy() -> tuple[Path | None, bool]:
+        proxy = manager.find_web_proxy(camera_id, camera_path)
+        if proxy is not None:
+            return proxy, False
+        return manager.find_quick_preview(camera_id, camera_path), True
+
+    local_file, is_quick = local_copy()
+    if local_file is None and manager.proxy_pending(camera_id, camera_path):
         logger.info("Clip %s from %s is still being prepared -- waiting for local copy", camera_path, camera_id)
         waited = 0.0
-        while waited < WEB_PROXY_WAIT_S and manager.proxy_pending(camera_id, camera_path):
+        while local_file is None and waited < WEB_PROXY_WAIT_S and manager.proxy_pending(camera_id, camera_path):
             await asyncio.sleep(WEB_PROXY_POLL_INTERVAL_S)
             waited += WEB_PROXY_POLL_INTERVAL_S
-        proxy_file = manager.find_web_proxy(camera_id, camera_path)
-    if proxy_file is not None:
-        logger.info("Serving local web copy %s", proxy_file)
-        resp = web.FileResponse(proxy_file)
+            local_file, is_quick = local_copy()
+        if local_file is None:
+            local_file, is_quick = local_copy()
+    if local_file is not None:
+        logger.info("Serving local %s %s", "quick preview" if is_quick else "web copy", local_file)
+        resp = web.FileResponse(local_file)
+        if is_quick:
+            # Don't let the browser keep the low-res copy: the next time the
+            # clip is opened the full-quality one is probably ready.
+            resp.headers["Cache-Control"] = "no-store"
+            resp.headers["Content-Type"] = "video/mp4"
         apply_cors_headers(request, resp)
         return resp
 
@@ -540,6 +660,9 @@ def build_app() -> web.Application:
     app.router.add_get("/health", health_handler)
     app.router.add_get("/storage", storage_handler)
     app.router.add_post("/takes/{takeId}/uploaded", take_uploaded_handler)
+    app.router.add_post("/uploads", uploads_enqueue_handler)
+    app.router.add_get("/uploads", uploads_list_handler)
+    app.router.add_post("/uploads/{uploadId}/{action}", uploads_action_handler)
     app.router.add_get("/cameras", cameras_handler)
     app.router.add_get("/cameras/status", all_camera_status_handler)
     app.router.add_get("/cameras/{camId}/status", camera_status_handler)
@@ -564,9 +687,12 @@ async def on_startup(app: web.Application) -> None:
         timeout=aiohttp.ClientTimeout(total=None, sock_read=STREAM_CLIP_SOCK_READ_TIMEOUT_S)
     )
     await manager.start_discovery()
+    # Continues any upload that was interrupted by the last shutdown.
+    await uploads.start()
 
 
 async def on_cleanup(app: web.Application) -> None:
+    await uploads.stop()
     await app["http_client"].close()
     await manager.stop_discovery()
 

@@ -115,6 +115,7 @@ releases in [docs/RELEASING.md](docs/RELEASING.md).
 | `gopro_drivers.py` | Camera protocols: Open GoPro API and the older gpControl API |
 | `cors.py` | Which websites may call the agent; DNS-rebinding protection |
 | `retention.py`, `agent_settings.py` | Disk thresholds and cleanup of uploaded clips |
+| `uploader.py` | Resumable background upload of original clips to the backend |
 | `media_validation.py` | Checks for empty or cut-off clips |
 | `launcher.py`, `camera_test_window.py` | Desktop window (Tk) and the "Test camera" preview |
 | `installer.py`, `setup_main.py`, `autostart.py` | Per-user installer, uninstaller, start at login |

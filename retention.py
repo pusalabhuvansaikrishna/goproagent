@@ -2,20 +2,21 @@
 
 Layout handled here:
   recordings/<take-id>/<camera-serial>/GX010001.MP4            GoPro original
-  recordings/<take-id>/<camera-serial>/GX010001_web.mp4        browser copy (what gets uploaded)
+  recordings/<take-id>/<camera-serial>/GX010001_web.mp4        browser-playable copy (uploaded next to the original)
+  recordings/<take-id>/<camera-serial>/GX010001_lrv.mp4        small quick-look copy for the review screen
   recordings/<take-id>/<camera-serial>/GX010001.uploaded       upload-confirmation marker
   recordings/<take-id>/<camera-serial>/GX010001.MP4.part       download in progress
   recordings/_failed/<take-id>/<camera-serial>/...             broken/truncated clips
 
-The agent itself never uploads anything -- the web app fetches the _web copy
-and uploads it to the backend. So the web app must TELL the agent when the
-backend accepted an upload (POST /takes/<takeId>/uploaded, see
-agent_server.py). That writes the ".uploaded" marker. Cleanup rules:
+A clip gets its ".uploaded" marker in one of two ways: the agent's own
+uploader (uploader.py) writes it once the backend has verified the original's
+checksum, or -- for uploads done by the web app itself -- the web app calls
+POST /takes/<takeId>/uploaded (see agent_server.py). Cleanup rules:
 
   * A clip WITHOUT a marker is never deleted (the only exceptions: 0-byte
     files and stale ".part"/".tmp" leftovers, which hold no usable video).
-  * With a marker: the _web copy is deleted right away (the backend has a
-    byte-identical copy); the original after keep_originals_days.
+  * With a marker: the _web and _lrv copies are deleted right away (the
+    backend has what it needs); the original after keep_originals_days.
   * Clips that are still downloading/converting (is_busy) are skipped.
   * Unplayable clips are moved to recordings/_failed and deleted after
     keep_failed_days.
@@ -52,7 +53,11 @@ RECORDINGS_DIR = DATA_DIR / "recordings"
 FAILED_DIRNAME = "_failed"
 MARKER_SUFFIX = ".uploaded"
 WEB_SUFFIX = "_web.mp4"
-PARTIAL_SUFFIXES = (".part", "_web.tmp.mp4")
+# Quick-look copy shown in the review screen: the camera's own low-resolution
+# file, or a fast low-quality conversion when the camera has none.
+LRV_SUFFIX = "_lrv.mp4"
+DERIVED_SUFFIXES = (WEB_SUFFIX, LRV_SUFFIX)
+PARTIAL_SUFFIXES = (".part", "_web.tmp.mp4", "_lrv.tmp.mp4")
 # Leftover partial files younger than this may still be in use.
 STALE_PARTIAL_AGE_S = 3600
 # An original without a web copy is only checked for truncation once it is
@@ -72,13 +77,18 @@ def safe_name(value: str) -> bool:
 
 
 def clip_stem(filename: str) -> str:
-    """"100GOPRO/GX010001.MP4" / "GX010001_web.mp4" -> "GX010001"."""
+    """"100GOPRO/GX010001.MP4" / "GX010001_web.mp4" / "GX010001_lrv.mp4" -> "GX010001"."""
     stem = Path(filename.replace("\\", "/")).stem
-    return stem[: -len("_web")] if stem.endswith("_web") else stem
+    return stem[:-4] if stem.endswith(("_web", "_lrv")) else stem
+
+
+def is_derived(p: Path) -> bool:
+    """A copy the agent made from a clip (never the only copy of anything)."""
+    return p.name.lower().endswith(DERIVED_SUFFIXES)
 
 
 def is_original(p: Path) -> bool:
-    return p.suffix.lower() == ".mp4" and not p.name.lower().endswith(WEB_SUFFIX) and not _is_partial(p)
+    return p.suffix.lower() == ".mp4" and not is_derived(p) and not _is_partial(p)
 
 
 def _is_partial(p: Path) -> bool:
@@ -88,7 +98,7 @@ def _is_partial(p: Path) -> bool:
 def _partial_stem(name: str) -> str:
     """"GX010001.MP4.part" / "GX010001_web.tmp.mp4" -> "GX010001"."""
     lower = name.lower()
-    if lower.endswith("_web.tmp.mp4"):
+    if lower.endswith(("_web.tmp.mp4", "_lrv.tmp.mp4")):
         return name[: -len("_web.tmp.mp4")]
     if lower.endswith(".part"):
         return clip_stem(name[: -len(".part")])
@@ -315,8 +325,8 @@ class _Cleaner:
             uploaded_at = read_marker_time(marker)
             clip = _clip_files(cam_dir, stem)
             for p in clip:
-                if p.name.lower().endswith(WEB_SUFFIX):
-                    self.delete(p, "uploaded; backend has this copy")
+                if is_derived(p):
+                    self.delete(p, "uploaded; local copy no longer needed")
             originals = [p for p in clip if is_original(p)]
             keep_days = self.settings.keep_originals_days
             if keep_days < 0:

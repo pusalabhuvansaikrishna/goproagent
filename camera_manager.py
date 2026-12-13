@@ -39,6 +39,7 @@ import logging
 import os
 import re
 import shutil
+import sys
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -55,7 +56,7 @@ from zeroconf.asyncio import AsyncServiceBrowser, AsyncServiceInfo, AsyncZerocon
 import retention
 from agent_settings import StorageSettings, load_settings
 from gopro_drivers import BaseCameraDriver, CameraUnreachable, detect_and_connect, probe_serial
-from media_validation import find_ffprobe, validate_clip
+from media_validation import check_mp4_structure, find_ffprobe, validate_clip
 
 logger = logging.getLogger("gopro-agent.camera_manager")
 
@@ -113,6 +114,23 @@ if FFMPEG_PATH is None:
 else:
     logger.info("Using ffmpeg at: %s", FFMPEG_PATH)
 
+# ---- Quick-look copy (what the review screen shows first) ----
+# The review screen used to wait for the whole 4K clip to be copied AND
+# converted before showing anything. GoPros already record a small H.264
+# "LRV" file next to every clip; fetching that takes a moment and needs no
+# conversion. Cameras/settings without one get a fast, low-quality conversion
+# instead. Either way it is only for looking at the take: it is never uploaded.
+QUICK_PREVIEW_SUFFIX = retention.LRV_SUFFIX
+LRV_DOWNLOAD_TIMEOUT_S = 45.0
+QUICK_PREVIEW_HEIGHT = "540"
+# Decoding the 4K original is what makes the quick preview slow, so it is
+# tried on the graphics chip first. ffmpeg's "-hwaccel auto" often ends up
+# decoding in software, so the platform's decoder is named; software decoding
+# is the fallback (a missing/unsupported GPU makes the first attempt fail
+# within a second).
+QUICK_PREVIEW_HWACCELS = {"win32": ["d3d11va"], "linux": ["vaapi"], "darwin": ["videotoolbox"]}.get(sys.platform, [])
+_GOPRO_CLIP_RE = re.compile(r"^(?P<dir>.*/)?G[XH](?P<num>\d{6})\.MP4$", re.IGNORECASE)
+
 MJPEG_BOUNDARY = "frame"
 PREVIEW_SUBSCRIBER_QUEUE_SIZE = 1
 
@@ -140,52 +158,92 @@ def usb_ip_for_serial(serial: str) -> str | None:
     return f"172.2{digits[0]}.1{digits[1]}{digits[2]}.51" if len(digits) == 3 and digits.isdigit() else None
 
 
+def lrv_camera_path(camera_path: str) -> str | None:
+    """"100GOPRO/GX010001.MP4" -> "100GOPRO/GL010001.LRV": the low-resolution
+    H.264 file a GoPro records next to each clip. None for other names."""
+    m = _GOPRO_CLIP_RE.match(camera_path or "")
+    return f"{m.group('dir') or ''}GL{m.group('num')}.LRV" if m else None
+
+
 async def make_web_proxy(src: Path) -> Path | None:
     """Creates <name>_web.mp4 (1080p H.264 + AAC) next to a downloaded clip so
     browsers can play it. Converts into a temp file first and renames it on
     success, so an interrupted conversion never leaves a broken stub that
     later runs would mistake for a finished proxy. Returns the proxy path, or
     None if nothing was created."""
+    return await _convert(
+        src, "_web", "web proxy",
+        ["-map", "0:v:0", "-map", "0:a:0?",
+         "-vf", "scale=1920:1080",
+         "-c:v", "libx264", "-preset", WEB_PROXY_PRESET, "-crf", WEB_PROXY_CRF,
+         "-pix_fmt", "yuv420p",
+         "-c:a", "aac"],
+    )
+
+
+async def make_quick_preview(src: Path) -> Path | None:
+    """Creates <name>_lrv.mp4: a small, fast, low-quality copy for the review
+    screen, for clips whose camera had no LRV file to fetch. Tuned for speed
+    only (hardware decoding when available, 540p, no audio, fastest preset):
+    it finishes well before the web proxy."""
+    return await _convert(
+        src, "_lrv", "quick preview",
+        ["-map", "0:v:0", "-an",
+         "-vf", f"scale=-2:{QUICK_PREVIEW_HEIGHT}:flags=fast_bilinear",
+         "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30",
+         "-pix_fmt", "yuv420p"],
+        input_attempts=[["-hwaccel", name] for name in QUICK_PREVIEW_HWACCELS] + [[]],
+    )
+
+
+async def _convert(src: Path, tag: str, what: str, output_args: list[str],
+                   input_attempts: list[list[str]] | None = None) -> Path | None:
+    """`input_attempts`: ffmpeg options placed before the input, tried in
+    order until one conversion succeeds (default: one attempt, no options)."""
     if not WEB_PROXY_ENABLED:
         return None
     if FFMPEG_PATH is None:
-        logger.warning("Cannot create web proxy for %s: ffmpeg not found", src)
+        logger.warning("Cannot create %s for %s: ffmpeg not found", what, src)
         return None
-    if src.suffix.lower() != ".mp4" or src.stem.endswith("_web"):
+    if src.suffix.lower() != ".mp4" or src.stem.endswith(("_web", "_lrv")):
         return None
 
-    dest = src.with_name(src.stem + "_web.mp4")
+    dest = src.with_name(f"{src.stem}{tag}.mp4")
     if dest.exists() and dest.stat().st_size > 1024:
         return dest
 
-    tmp = src.with_name(src.stem + "_web.tmp.mp4")
+    tmp = src.with_name(f"{src.stem}{tag}.tmp.mp4")
     proc: asyncio.subprocess.Process | None = None
     try:
-        logger.info("Creating web proxy for %s ...", src.name)
-        proc = await asyncio.create_subprocess_exec(
-            FFMPEG_PATH,
-            "-nostdin", "-y", "-loglevel", "error",
-            "-i", str(src),
-            "-map", "0:v:0", "-map", "0:a:0?",
-            "-vf", "scale=1920:1080",
-            "-c:v", "libx264", "-preset", WEB_PROXY_PRESET, "-crf", WEB_PROXY_CRF,
-            "-pix_fmt", "yuv420p",
-            "-c:a", "aac",
-            "-movflags", "+faststart",
-            "-f", "mp4",
-            str(tmp),
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        _, err = await proc.communicate()
-        if proc.returncode == 0 and tmp.exists() and tmp.stat().st_size > 1024:
-            tmp.replace(dest)
-            logger.info("Created web proxy %s", dest)
-            return dest
-        logger.error(
-            "Web proxy for %s failed (exit %s): %s",
-            src, proc.returncode, err.decode(errors="replace")[-500:],
-        )
+        logger.info("Creating %s for %s ...", what, src.name)
+        started = time.monotonic()
+        attempts = input_attempts or [[]]
+        for number, input_args in enumerate(attempts, start=1):
+            proc = await asyncio.create_subprocess_exec(
+                FFMPEG_PATH,
+                "-nostdin", "-y", "-loglevel", "error",
+                *input_args,
+                "-i", str(src),
+                *output_args,
+                "-movflags", "+faststart",
+                "-f", "mp4",
+                str(tmp),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, err = await proc.communicate()
+            if proc.returncode == 0 and tmp.exists() and tmp.stat().st_size > 1024:
+                tmp.replace(dest)
+                logger.info("Created %s %s in %.1fs", what, dest, time.monotonic() - started)
+                return dest
+            if number < len(attempts):
+                logger.info("%s for %s: '%s' did not work on this computer, trying without it",
+                            what.capitalize(), src.name, " ".join(input_args))
+                continue
+            logger.error(
+                "%s for %s failed (exit %s): %s",
+                what.capitalize(), src, proc.returncode, err.decode(errors="replace")[-500:],
+            )
         return None
     except asyncio.CancelledError:
         # Agent is stopping: don't leave ffmpeg running in the background.
@@ -194,7 +252,7 @@ async def make_web_proxy(src: Path) -> Path | None:
                 proc.kill()
         raise
     except Exception:  # noqa: BLE001
-        logger.exception("Web proxy for %s failed", src)
+        logger.exception("%s for %s failed", what.capitalize(), src)
         return None
     finally:
         with contextlib.suppress(OSError):
@@ -1045,7 +1103,16 @@ class CameraManager:
     def find_web_proxy(self, camera_id: str, camera_path: str) -> Path | None:
         """Newest finished "<clip>_web.mp4" saved for this camera and camera
         path (e.g. "100GOPRO/GX011284.MP4"), or None."""
-        name = Path(camera_path).stem + "_web.mp4"
+        return self._find_copy(camera_id, camera_path, "_web.mp4")
+
+    def find_quick_preview(self, camera_id: str, camera_path: str) -> Path | None:
+        """Newest quick-look copy ("<clip>_lrv.mp4") for this clip, or None.
+        It exists long before the web proxy does."""
+        return self._find_copy(camera_id, camera_path, QUICK_PREVIEW_SUFFIX)
+
+    @staticmethod
+    def _find_copy(camera_id: str, camera_path: str, suffix: str) -> Path | None:
+        name = Path(camera_path).stem + suffix
         best: Path | None = None
         for p in RECORDINGS_DIR.glob(f"*/{camera_id}/{name}"):
             try:
@@ -1072,10 +1139,50 @@ class CameraManager:
         """True while this clip is still being downloaded or converted."""
         return (camera_id, Path(camera_path).name) in self._pending_proxy
 
-    def _schedule_web_proxy(self, path: Path, key: tuple[str, str] | None = None) -> None:
-        """Runs make_web_proxy in the background so it never delays the next
-        recording or the next download."""
-        task = asyncio.create_task(make_web_proxy(path))
+    def is_downloading(self, take_id: str, camera_id: str, filename: str) -> bool:
+        """True while this clip is still being copied off its camera."""
+        return (take_id, camera_id, retention.clip_stem(filename)) in self._downloading
+
+    async def _fetch_camera_preview(self, cam: ManagedCamera, seg: Segment, dest: Path) -> bool:
+        """Copies the camera's own low-resolution file for this clip to
+        `dest`. Small, so it takes a moment. False if the camera has none (or
+        it could not be read) -- never an error: the clip itself is unaffected."""
+        if dest.exists() and dest.stat().st_size > 1024:
+            return True
+        lrv_path = lrv_camera_path(seg.camera_path)
+        if lrv_path is None:
+            return False
+        part = dest.with_name(dest.name + ".part")
+        try:
+            with self._activity(cam):
+                await asyncio.wait_for(cam.driver.download_file(lrv_path, part), LRV_DOWNLOAD_TIMEOUT_S)
+            ok = part.stat().st_size > 1024 and (await asyncio.to_thread(check_mp4_structure, part)).ok
+            if ok:
+                part.replace(dest)
+                logger.info("Quick preview ready: %s (camera's low-res file %s)", dest.name, lrv_path)
+                return True
+            logger.info("Camera %s has no usable low-res file for %s", cam.name, seg.camera_path)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.info("No low-res file for %s on %s (%s) -- will convert a quick preview instead",
+                        seg.camera_path, cam.name, exc)
+        with contextlib.suppress(OSError):
+            part.unlink(missing_ok=True)
+        return False
+
+    @staticmethod
+    async def _make_copies(path: Path, need_quick_preview: bool) -> Path | None:
+        if need_quick_preview:
+            await make_quick_preview(path)
+        return await make_web_proxy(path)
+
+    def _schedule_web_proxy(self, path: Path, key: tuple[str, str] | None = None,
+                            need_quick_preview: bool = False) -> None:
+        """Runs the conversions in the background so they never delay the next
+        recording or the next download: first the quick preview (only when the
+        camera had no low-res file), then the browser-playable web proxy."""
+        task = asyncio.create_task(self._make_copies(path, need_quick_preview))
         self._proxy_tasks.add(task)
         task.add_done_callback(self._proxy_tasks.discard)
         if key is not None:
@@ -1121,7 +1228,12 @@ class CameraManager:
             part_path = dest_dir / (seg.filename + ".part")
             busy_key = (take_id, camera_id, retention.clip_stem(seg.filename))
             self._downloading.add(busy_key)
+            quick_path = dest_dir / (Path(seg.filename).stem + QUICK_PREVIEW_SUFFIX)
+            have_quick_preview = False
             try:
+                # First the camera's small low-res file, so the review screen
+                # has something to show while the big original is still copying.
+                have_quick_preview = await self._fetch_camera_preview(cam, seg, quick_path)
                 try:
                     with self._activity(cam):
                         await cam.driver.download_file(seg.camera_path, part_path)
@@ -1129,6 +1241,7 @@ class CameraManager:
                     logger.exception("Failed to archive %s from %s", seg.camera_path, camera_id)
                     with contextlib.suppress(OSError):
                         part_path.unlink(missing_ok=True)
+                        quick_path.unlink(missing_ok=True)
                     await fail(seg, key, f"Copy from camera failed ({exc}). The clip is still on the SD card.")
                     return
 
@@ -1149,6 +1262,8 @@ class CameraManager:
                             logger.exception("Could not move broken clip %s -- deleting it", part_path)
                             with contextlib.suppress(OSError):
                                 part_path.unlink(missing_ok=True)
+                    with contextlib.suppress(OSError):
+                        quick_path.unlink(missing_ok=True)
                     await fail(seg, key, f"Clip is unplayable ({check.reason}). "
                                          f"Check the camera's SD card for the original.")
                     return
@@ -1163,7 +1278,7 @@ class CameraManager:
             # Outside the busy block: converting only reads the local file,
             # so the camera is free for health checks and the next take.
             # The pending key is cleared when the conversion finishes.
-            self._schedule_web_proxy(dest_path, key)
+            self._schedule_web_proxy(dest_path, key, need_quick_preview=not have_quick_preview)
 
         jobs = [
             download_one(camera_id, seg)

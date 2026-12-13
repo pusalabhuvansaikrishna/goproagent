@@ -20,6 +20,21 @@ Every setting can be given in two places (the environment variable wins):
   cleanup_interval_min / GOPRO_AGENT_CLEANUP_INTERVAL_MIN 60     How often cleanup + disk check run (also
                                                                  run once at startup).
   cleanup_dry_run / GOPRO_AGENT_CLEANUP_DRY_RUN          false   Only log what cleanup would delete.
+
+Uploading original clips to the backend (uploader.py):
+
+  upload_concurrent_videos / GOPRO_AGENT_UPLOAD_CONCURRENT_VIDEOS  1   Videos uploaded at the same time.
+  upload_parallel_chunks / GOPRO_AGENT_UPLOAD_PARALLEL_CHUNKS      2   Chunks of one video sent at the same time.
+                                                                 More is NOT faster on a slow link: it only
+                                                                 splits the same bandwidth. Use 1 on a very
+                                                                 slow or unstable connection.
+  upload_chunk_mb / GOPRO_AGENT_UPLOAD_CHUNK_MB                    0   Chunk size in MB. 0 = use the backend's
+                                                                 size (8 MB by default). Smaller chunks lose
+                                                                 less when a connection drops.
+  upload_chunk_timeout_s / GOPRO_AGENT_UPLOAD_CHUNK_TIMEOUT_S      900 Give up on one chunk after this long and
+                                                                 send it again.
+  upload_max_backoff_s / GOPRO_AGENT_UPLOAD_MAX_BACKOFF_S          60  Longest wait between retries while the
+                                                                 connection is down (2s, 4s, 8s ... up to this).
 """
 
 from __future__ import annotations
@@ -47,6 +62,11 @@ class StorageSettings:
     download_min_free_gb: float = 2
     cleanup_interval_min: float = 60
     cleanup_dry_run: bool = False
+    upload_concurrent_videos: float = 1
+    upload_parallel_chunks: float = 2
+    upload_chunk_mb: float = 0
+    upload_chunk_timeout_s: float = 900
+    upload_max_backoff_s: float = 60
 
     @property
     def min_free_bytes(self) -> int:
@@ -69,6 +89,11 @@ _FIELDS = {
     "download_min_free_gb": float,
     "cleanup_interval_min": float,
     "cleanup_dry_run": bool,
+    "upload_concurrent_videos": float,
+    "upload_parallel_chunks": float,
+    "upload_chunk_mb": float,
+    "upload_chunk_timeout_s": float,
+    "upload_max_backoff_s": float,
 }
 
 
